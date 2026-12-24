@@ -32,18 +32,12 @@ set(SOURCES
 
 add_executable(Klaxon-ActionMax ${SOURCES})
 set_target_properties(Klaxon-ActionMax PROPERTIES SUFFIX ".elf")
+target_compile_options(Klaxon-ActionMax PRIVATE -Wall -Wextra)
 
 target_link_libraries(Klaxon-ActionMax
-    SDL2_mixer
     SDL2_image
     SDL2_ttf
     SDL2
-    # SDL2_mixer deps
-    modplug
-    mpg123
-    vorbisfile
-    vorbis
-    ogg
     # SDL2_ttf deps
     harfbuzz
     freetype

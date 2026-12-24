@@ -22,6 +22,7 @@ std::vector<FontEntry> g_fonts;
 // stdio read of the whole file — this call pattern is proven working on
 // both /vol/content and /vol/external01 (FileExists / log writes use it).
 bool ReadWholeFile(const std::string& path, std::vector<uint8_t>& out) {
+    out.clear();
     // Sequential reads only: no fseek/ftell (SEEK on the content mount is a
     // hang suspect), chunked so a stuck size is visible in the log.
     FILE* f = fopen(path.c_str(), "rb");
@@ -43,6 +44,7 @@ bool ReadWholeFile(const std::string& path, std::vector<uint8_t>& out) {
     bool ok = !ferror(f) && !out.empty();
     fclose(f);
     if (!ok) {
+        out.clear();
         KLAXON_LOG("res: read error at %zu bytes: %s", total, path.c_str());
         return false;
     }
@@ -148,7 +150,7 @@ bool ResDecodeWav(int stagedId, uint32_t deviceRate, SfxClip* out) {
     }
 
     size_t off = 12;
-    uint32_t fmtRate = 0, fmtBits = 0, fmtChannels = 0;
+    uint32_t fmtAudioFormat = 0, fmtRate = 0, fmtBits = 0, fmtChannels = 0;
     const uint8_t* data = nullptr;
     uint32_t dataLen = 0;
     bool haveFmt = false, haveData = false;
@@ -158,29 +160,39 @@ bool ResDecodeWav(int stagedId, uint32_t deviceRate, SfxClip* out) {
                           ((uint32_t)b[off+2] << 16) | ((uint32_t)b[off+3] << 24);
         uint32_t ckSize = (uint32_t)b[off+4] | ((uint32_t)b[off+5] << 8) |
                           ((uint32_t)b[off+6] << 16) | ((uint32_t)b[off+7] << 24);
+        const size_t avail = b.size() - (off + 8);
         if (ckId == 0x20746D66) {   // 'fmt '
-            fmtChannels = (uint32_t)b[off+10] | ((uint32_t)b[off+11] << 8);
-            fmtRate     = (uint32_t)b[off+12] | ((uint32_t)b[off+13] << 8) |
-                          ((uint32_t)b[off+14] << 16) | ((uint32_t)b[off+15] << 24);
-            fmtBits     = (uint32_t)b[off+22] | ((uint32_t)b[off+23] << 8);
+            if (ckSize < 16 || avail < 16) {
+                KLAXON_LOG("res: wav fmt chunk truncated: %s", s.path.c_str());
+                return false;
+            }
+            fmtAudioFormat = (uint32_t)b[off+8] | ((uint32_t)b[off+9] << 8);
+            fmtChannels    = (uint32_t)b[off+10] | ((uint32_t)b[off+11] << 8);
+            fmtRate        = (uint32_t)b[off+12] | ((uint32_t)b[off+13] << 8) |
+                             ((uint32_t)b[off+14] << 16) | ((uint32_t)b[off+15] << 24);
+            fmtBits        = (uint32_t)b[off+22] | ((uint32_t)b[off+23] << 8);
             haveFmt = true;
         } else if (ckId == 0x61746164) {  // 'data'
             data = b.data() + off + 8;
-            dataLen = (off + 8 + ckSize <= b.size()) ? ckSize
-                                                     : (uint32_t)(b.size() - off - 8);
+            dataLen = ((size_t)ckSize <= avail) ? ckSize : (uint32_t)avail;
             haveData = true;
         }
-        off += 8 + ckSize + (ckSize & 1);
+        // Guard against 32-bit size_t overflow on malformed chunk sizes.
+        if ((size_t)ckSize > avail) break;
+        size_t pad = (size_t)(ckSize & 1);
+        if (pad > avail - (size_t)ckSize) break;
+        off += 8 + (size_t)ckSize + pad;
     }
 
     if (!haveFmt || !haveData) {
         KLAXON_LOG("res: wav missing fmt/data chunk: %s", s.path.c_str());
         return false;
     }
-    if (fmtRate == 0 || (fmtChannels != 1 && fmtChannels != 2) ||
+    if (fmtAudioFormat != 1 || fmtRate == 0 ||
+        (fmtChannels != 1 && fmtChannels != 2) ||
         (fmtBits != 8 && fmtBits != 16)) {
-        KLAXON_LOG("res: wav format unsupported rate=%u ch=%u bits=%u: %s",
-                   fmtRate, fmtChannels, fmtBits, s.path.c_str());
+        KLAXON_LOG("res: wav format unsupported fmt=%u rate=%u ch=%u bits=%u: %s",
+                   fmtAudioFormat, fmtRate, fmtChannels, fmtBits, s.path.c_str());
         return false;
     }
 

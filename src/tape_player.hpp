@@ -5,17 +5,16 @@
 // Design:
 //   * A dedicated decode thread runs on CPU2 (the OS cores are 0/1; SDL's
 //     main loop lives on 1).  It drives pl_mpeg and feeds two consumers:
-//       - AUDIO: pl_mpeg audio callback -> S16 ring buffer, drained by our
-//         own SDL audio callback.  The device IS the master clock.
-//       - VIDEO: pl_mpeg video callback -> latest-wins RGBA frame slots.
-//         The main thread polls the newest frame; slower rendering simply
-//         drops old frames, never blocks the decoder.
-//   * NO SDL_mixer.  Every SDL_mixer entry point (Mix_LoadWAV, Mix_QuickLoad
-//     RAW, Mix_PlayChannel) takes the audio-device lock, and on this port a
-//     take of that lock after the callback thread is live deadlocks: the
-//     main thread stops with no log line.  SFX are decoded to plain S16 PCM
-//     at boot and triggered through a lock-free queue that the audio
-//     callback drains.
+//       - AUDIO: pl_mpeg audio callback -> lock-free SPSC S16 ring buffer,
+//         drained by our own SDL audio callback.  The device IS the master
+//         clock (with wall-clock fallback when audio is disabled or reaches
+//         EOF before video).
+//       - VIDEO: pl_mpeg video callback -> chronological FIFO RGBA slots.
+//         The main thread polls every decoded frame in order (so HitDetector
+//         sees exact consecutive flash states) and renders the newest one.
+//   * NO SDL_mixer.  Every SDL_mixer entry point takes the audio-device lock,
+//     which deadlocks on this port after the callback thread is live.  SFX are
+//     decoded to plain S16 PCM at boot and triggered through a lock-free queue.
 //   * Segment timeline mirrors the Singe scripts: the intro segment is cut
 //     at `lengthIntro` authored frames even if the file carries a few more,
 //     gameplay runs for exactly `lengthGame` frames, the menu loops.
@@ -23,14 +22,13 @@
 //     same frame the user sees, exactly like vldpGetPixel in Singe.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 
 #include <coreinit/mutex.h>
 #include <coreinit/thread.h>
-
-#include <atomic>
 
 #include <SDL.h>
 
@@ -71,16 +69,17 @@ public:
     void resume();
     void stop();
 
-    // State queries (main thread).
-    bool      active() const { return phase_ != TapePhase::IDLE; }
-    TapePhase phase()  const { return phase_; }
+    // State queries (main thread, thread-safe).
+    bool      active() const { return atomicPhase_.load(std::memory_order_acquire) != TapePhase::IDLE; }
+    TapePhase phase()  const { return atomicPhase_.load(std::memory_order_acquire); }
     // True when the current phase reached its authored end (intro cut or
     // game end).  Menu phases never end (they loop).
     bool phaseEnded();
     bool openFailed();   // last load failed (missing/corrupt file)
 
-    // Main thread: returns true once when a newer frame exists; the newest
-    // frame becomes the held frame (used for render + pixel sampling).
+    // Main thread: returns true once per unread decoded frame in chronological
+    // (FIFO) order; the consumed frame becomes the held frame (used for pixel
+    // sampling and rendering).
     bool pollFrame();
     const TapeFrame& frame() const { return heldFrame_; }
 
@@ -105,9 +104,10 @@ public:
     void startAudio();
 
     // Diagnostics.
-    uint32_t audioUnderruns() const;
-    uint32_t framesDropped()  const;
-    float    decodeMsPerFrame() const;
+    uint32_t audioUnderruns() const { return underruns_.load(std::memory_order_relaxed); }
+    uint32_t framesDropped()  const { return videoDropped_.load(std::memory_order_relaxed); }
+    uint32_t audioDropped()   const { return audioDropped_.load(std::memory_order_relaxed); }
+    float    decodeMsPerFrame() const { return decodeMs_; }
     uint32_t audioDeviceRate() const { return deviceRate_; }
     uint32_t audioPeriods()   const { return periods_.load(std::memory_order_relaxed); }
     int      activeVoices()   const { return voicesActive_.load(std::memory_order_relaxed); }
@@ -124,8 +124,11 @@ private:
 
     struct Slot {
         std::unique_ptr<uint8_t[]> buf;
-        int width = 0, height = 0, frame = 0;
-        bool filled = false;
+        int      width  = 0;
+        int      height = 0;
+        int      frame  = 0;
+        uint64_t seq    = 0;
+        bool     filled = false;
     };
 
     struct Voice {
@@ -139,6 +142,8 @@ private:
     static const int kMaxVoices = 8;
     static const int kMaxSfx    = 16;
     static const int kTrigCap   = 32;   // power of two
+    static const uint32_t kRingCap  = 16384;  // power of two (~341 ms at 48 kHz)
+    static const uint32_t kRingMask = kRingCap - 1;
 
     static void videoCb(plm_t* plm, plm_frame_t* frame, void* user);
     static void audioCb(plm_t* plm, plm_samples_t* samples, void* user);
@@ -148,6 +153,7 @@ private:
     void decodeLoop();
     bool openSegmentLocked();          // lock_ held; uses pending cmd
     void closeSegmentLocked();
+    void clearSlotsLocked();
     void pushAudio(const float* interleaved, int frames);
 
     // --- audio-thread side (NO locks, NO allocation, NO file I/O) ----------
@@ -156,47 +162,55 @@ private:
 
     // --- state (guarded by lock_ unless noted) -----------------------------
     OSMutex  lock_{};
+    bool     mutexInit_ = false;
     OSThread thread_{};
     bool     threadUp_ = false;
     bool     shutDown_ = false;
     std::atomic<bool> threadDone_{false};   // set by the decode thread on exit
-    uint8_t* stack_ = nullptr;   // decode-thread stack (freed in shutdown)
+    uint8_t* stack_ = nullptr;   // decode-thread stack (left unfreed on abandon)
 
     Cmd      cmd_;                // pending command
     bool     paused_ = false;
     bool     quitThread_ = false; // shutdown only: decode thread returns
     bool     audioOpen_ = false;
     TapePhase phase_ = TapePhase::IDLE;
+    std::atomic<TapePhase> atomicPhase_{TapePhase::IDLE};
     bool     phaseEndedFlag_ = false;
     bool     openFailedFlag_ = false;
 
     // decode-thread members
     plm_t*   plm_ = nullptr;
     std::string currentPath_;
-    int  framesInPhase_ = 0;
-    int  maxFrames_ = 0;
-    bool loop_ = false;
-    int  width_ = 0, height_ = 0;
-    double lastVideoTime_ = -1.0;
-    int  latestSlot_ = -1;        // newest filled slot, -1 none
+    int      framesInPhase_ = 0;
+    int      maxFrames_ = 0;
+    bool     loop_ = false;
+    int      width_ = 0, height_ = 0;
+    double   lastVideoTime_ = -1.0;
+    uint64_t frameSeq_ = 0;
+    int      audioCallbacksThisStep_ = 0;
 
-    // frame slots (latest-wins)
+    // decode-thread staging buffer (so plm_frame_to_rgba runs WITHOUT lock_)
+    std::unique_ptr<uint8_t[]> decodeBuf_;
+    int decodeBufW_ = 0, decodeBufH_ = 0;
+
+    // frame slots (chronological FIFO; oldest overwritten if consumer stalls)
     Slot slots_[3];
 
     // held frame (main thread only, no lock needed)
     std::unique_ptr<uint8_t[]> heldBuf_;
     TapeFrame heldFrame_{};
 
-    // --- audio ring (LOCK-FREE: the mixer callback runs in SDL's audio
-    // context where blocking on a mutex wedges the audio thread on real
-    // hardware — atomics only, no OSMutex anywhere near the callback) ---
+    // --- audio ring (LOCK-FREE Lamport SPSC: monotonically increasing
+    // ringWr_/ringRd_ indexed modulo kRingCap.  NO OSMutex near callback.) ---
     std::unique_ptr<int16_t[]> ring_;
-    size_t ringCap_ = 0;          // stereo sample-pairs
     std::atomic<uint32_t> ringRd_{0};
     std::atomic<uint32_t> ringWr_{0};
-    std::atomic<uint32_t> ringCount_{0};
+    std::atomic<uint32_t> ringDiscardUntil_{0};
+    std::atomic<bool>     tapeAudioActive_{false};
+    std::atomic<bool>     tapePaused_{false};
     std::atomic<uint32_t> underruns_{0};
-    std::atomic<uint32_t> dropped_{0};
+    std::atomic<uint32_t> videoDropped_{0};
+    std::atomic<uint32_t> audioDropped_{0};
     uint32_t deviceRate_ = 48000;
     uint32_t streamRate_ = 48000;
     double   resamplePos_ = 0.0;

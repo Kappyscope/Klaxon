@@ -27,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$SourceRoot = $SourceRoot.TrimEnd('\', '/')
 
 $Root = Split-Path -Parent $PSScriptRoot   # script lives in tools\; project root is its parent
 if (-not (Test-Path (Join-Path $Root 'CMakeLists.txt'))) { $Root = $PSScriptRoot }
@@ -165,15 +166,19 @@ function Get-FfprobeCsv {
 
 function Get-Mpeg1FrameRateCode {
     # Reads the frame_rate_code from the first MPEG-1 sequence header
-    # (start code 00 00 01 B3).  Code 4 = 30000/1001 (29.97).
-    # NOTE: the bundled ffprobe nightly misreports r_frame_rate for MPEG-1
-    # streams (a synthetic 29.97 encode probes as 60000/1001), so the gate
-    # below trusts the sequence header itself - the same thing pl_mpeg reads.
+    # (start code 00 00 01 B3) within the first 64 KiB (avoids loading a
+    # ~500 MB tape into RAM).  Code 4 = 30000/1001 (29.97).
     param([string]$Path)
-    $bytes = [IO.File]::ReadAllBytes($Path)
-    for ($i = 0; $i -lt ($bytes.Length - 12); $i++) {
-        if ($bytes[$i] -eq 0 -and $bytes[$i+1] -eq 0 -and $bytes[$i+2] -eq 1 -and $bytes[$i+3] -eq 0xB3) {
-            return [int]($bytes[$i+7] -band 0x0F)
+    $buf = New-Object byte[] 65536
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        $n = $fs.Read($buf, 0, $buf.Length)
+    } finally {
+        $fs.Close()
+    }
+    for ($i = 0; $i -lt ($n - 12); $i++) {
+        if ($buf[$i] -eq 0 -and $buf[$i+1] -eq 0 -and $buf[$i+2] -eq 1 -and $buf[$i+3] -eq 0xB3) {
+            return [int]($buf[$i+7] -band 0x0F)
         }
     }
     return 0
@@ -301,22 +306,8 @@ foreach ($game in $Games) {
         -AuthoredLen ([int]$cfg['lengthGame']) `
         -OutPath (Join-Path $MediaDir "$game\tape.mpg")
 
-    # Title background still (backgroundFrame, 1-based -> select n >= bg-1)
-    $bgFrame = [int]$cfg['backgroundFrame']
-    if ($bgFrame -gt 0) {
-        $bgOut = Join-Path $RomfsBgDir "$game.png"
-        if (-not (Test-Path $bgOut) -or $Force) {
-            & ffmpeg -y -hide_banner -loglevel error `
-                -i (Join-Path $CommonSrc "$game\video_$game.m2v") `
-                -vf ("select=gte(n\,{0})" -f ($bgFrame - 1)) -frames:v 1 `
-                $bgOut
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $bgOut)) {
-                Log ("WARNING: background still for {0} failed (bg={1})" -f $game, $bgFrame)
-            } else {
-                Log ("bg still: {0} (frame {1})" -f $bgOut, $bgFrame)
-            }
-        }
-    }
+    # (Background stills are no longer generated into romfs/assets/backgrounds;
+    # the app uses a flat title field to save ~18 MB of texture/romfs memory.)
 
     # game.cfg for the app - generated from the Singe script, single source of truth
     $gameDir = Join-Path $RomfsGames $game

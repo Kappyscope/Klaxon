@@ -175,9 +175,9 @@ def find_target_pixel(rgb, pf, want_high):
     lo = pf["lowThreshold"]
     hi = pf["highThreshold"]
     step = 6
-    for oy in range(pf["sensorTop"] + 4, pf["sensorY"], step):
+    for oy in range(4, pf["sensorY"], step):
         for ox in range(4, pf["sensorX"], step):
-            if ox < pf["sensorLeft"] and oy < pf["sensorTop"]:
+            if ox >= pf["sensorLeft"] and oy >= pf["sensorTop"]:
                 continue  # sensor patch region
             vx, vy = overlay_to_video(ox, oy)
             off = (vy * FRAME_W + vx) * 3

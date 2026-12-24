@@ -25,7 +25,22 @@ $ErrorActionPreference = 'Stop'
 
 $Root      = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path (Join-Path $Root 'CMakeLists.txt'))) { $Root = $PSScriptRoot }
-$Bash      = 'E:\devkitPro\msys2\usr\bin\bash.exe'
+
+$bashCandidates = @()
+if ($env:DEVKITPRO) {
+    $dkpWin = $env:DEVKITPRO -replace '^/([a-zA-Z])/', '$1:\' -replace '/', '\'
+    $bashCandidates += (Join-Path $dkpWin 'msys2\usr\bin\bash.exe')
+}
+$bashCandidates += @(
+    'C:\devkitPro\msys2\usr\bin\bash.exe',
+    'E:\devkitPro\msys2\usr\bin\bash.exe',
+    'D:\devkitPro\msys2\usr\bin\bash.exe'
+)
+$Bash = $bashCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Bash) {
+    Write-Host 'FATAL: devkitPro msys2 bash.exe not found (checked DEVKITPRO, C:, E:, D:).' -ForegroundColor Red
+    exit 1
+}
 
 # ---------------------------------------------------------------------------
 # 0. Space-free paths
@@ -53,7 +68,12 @@ function Ensure-SourceJunction([string]$target) {
             if ($item.LinkType -eq 'Junction' -and @($item.Target)[0] -eq $target) {
                 return $path                      # already correct
             }
-            if ($item.LinkType -eq 'Junction') { Remove-Item $path -Force }
+            if ($item.LinkType -eq 'Junction') {
+                # In Windows PowerShell 5.1, Remove-Item on a junction either
+                # prompts interactively or (with -Recurse) walks into the target.
+                # Directory::Delete removes ONLY the junction reparse point.
+                [System.IO.Directory]::Delete($path)
+            }
             elseif ((Get-ChildItem $path -Force | Measure-Object).Count -eq 0) { Remove-Item $path -Force }
             else { continue }                     # real directory with content: leave it alone
         }
@@ -134,8 +154,8 @@ $wuhbMB = (Get-Item $WuhbInDist).Length / 1MB
 Log ("  .wuhb: {0:N1} MB (assets + game configs + manifest inside)" -f $wuhbMB)
 
 $dataDir = Join-Path $DistApp 'data'
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 if (Test-Path $MediaDir) {
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Copy-Item -Path $MediaDir -Destination (Join-Path $dataDir 'media') -Recurse -Force
     $mediaFiles = (Get-ChildItem -Recurse -File (Join-Path $dataDir 'media') | Measure-Object).Count
     $mediaMB = ((Get-ChildItem -Recurse -File (Join-Path $dataDir 'media') | Measure-Object Length -Sum).Sum) / 1MB

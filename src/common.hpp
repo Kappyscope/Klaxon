@@ -3,30 +3,23 @@
 // On the Wii U there is no "sd:" device (that is a Wii/libogc convention).
 // wut registers the SD card as /vol/external01, also reachable via
 // fs:/vol/external01.  The app installs to <SD>:/wiiu/apps/Klaxon-ActionMax/;
-// large media lives next to the .wuhb under media/, small assets are packed
-// into the .wuhb and show up under /vol/content.
+// large media lives next to the .wuhb under data/media/, small assets are
+// packed into the .wuhb and show up under /vol/content.
 #pragma once
 
 #include <cstdio>
 #include <string>
 
 // ---------------------------------------------------------------------------
-// Logging
+// Logging (thread-safe across main, decode, and watchdog threads)
 // ---------------------------------------------------------------------------
 
 bool LogInit();
 void LogClose();
 FILE* KlaxonLog();
+void KlaxonLogWrite(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-#define KLAXON_LOG(...)                                                    \
-    do {                                                                   \
-        FILE* _f = KlaxonLog();                                            \
-        if (_f) {                                                          \
-            fprintf(_f, "[Klaxon] " __VA_ARGS__);                          \
-            fprintf(_f, "\n");                                             \
-            fflush(_f);                                                    \
-        }                                                                  \
-    } while (0)
+#define KLAXON_LOG(...) KlaxonLogWrite(__VA_ARGS__)
 
 // ---------------------------------------------------------------------------
 // Paths

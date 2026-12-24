@@ -1,4 +1,4 @@
-# extract_assets.ps1 — Klaxon asset pipeline (PC-side)
+﻿# extract_assets.ps1 — Klaxon asset pipeline (PC-side)
 #
 # Extracts the Singe emulator assets from actionmax.zip (downloaded from
 # https://archive.org/details/singev1-actionmax) into romfs\assets, organized:
@@ -9,11 +9,17 @@
 # Validates magic bytes of every extracted file and reports anything missing.
 
 param(
-    [string]$ZipPath = 'E:\ACTIONMAX RESOURCES\Remux - IA\actionmax\actionmax.zip',
+    [string]$SourceRoot = 'E:\ACTIONMAX RESOURCES',
+    [string]$Tree = 'Singe - IA',
+    [string]$ZipPath = '',
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $ZipPath) {
+    $ZipPath = Join-Path (Join-Path $SourceRoot $Tree) 'actionmax\actionmax.zip'
+}
 
 $Root = Split-Path -Parent $PSScriptRoot   # script lives in tools\; project root is its parent
 if (-not (Test-Path (Join-Path $Root 'CMakeLists.txt'))) { $Root = $PSScriptRoot }

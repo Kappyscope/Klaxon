@@ -39,13 +39,27 @@ void applyDefaults(GameConfig& cfg, const char* id, const char* title) {
     cfg.lengthGame      = 0;
     cfg.lengthMenu      = 96;
     cfg.backgroundFrame = 0;
-    if (id == std::string("bluethunder")) {
+    if (id == std::string("38ambushalley")) {
+        cfg.sensorLeft      = 288;
+        cfg.lengthGame      = 27819;
+        cfg.backgroundFrame = 819;
+    } else if (id == std::string("bluethunder")) {
         // Blue Thunder's script differs from the others (verified 2026-11).
-        cfg.highThreshold = 64;
-        cfg.sensorX       = 320;
-        cfg.sensorY       = 210;
-        cfg.sensorLeft    = 288;
+        cfg.highThreshold   = 64;
+        cfg.sensorX         = 320;
+        cfg.sensorY         = 210;
+        cfg.sensorLeft      = 288;
+        cfg.lengthGame      = 27594;
         cfg.backgroundFrame = 2453;
+    } else if (id == std::string("hydrosub2021")) {
+        cfg.lengthGame      = 28464;
+        cfg.backgroundFrame = 4622;
+    } else if (id == std::string("popsghostly")) {
+        cfg.lengthGame      = 31479;
+        cfg.backgroundFrame = 2090;
+    } else if (id == std::string("sonicfury")) {
+        cfg.lengthGame      = 26289;
+        cfg.backgroundFrame = 8006;
     }
 }
 }  // namespace
@@ -84,6 +98,78 @@ bool GameRegistry::parseGameCfg(const std::string& path, GameConfig& cfg) {
     return applied > 0;
 }
 
+bool GameRegistry::verifyFileAgainstManifest(const std::string& filePath,
+                                             const std::string& manifestRel,
+                                             bool fullVerify,
+                                             uint64_t* outSize,
+                                             std::string* outHash,
+                                             std::string& outNote) const {
+    if (!manifestLoaded_) {
+        outNote = "manifest missing; existence check only";
+        return true;
+    }
+
+    const ManifestEntry* entry = nullptr;
+    for (const auto& m : manifest_) {
+        if (m.first == manifestRel) { entry = &m.second; break; }
+    }
+
+    FILE* f = fopen(filePath.c_str(), "rb");
+    if (!f) {
+        outNote = "media not readable";
+        return false;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        outNote = "media seek failed";
+        return false;
+    }
+    long size = ftell(f);
+    fclose(f);
+    if (size < 0) {
+        outNote = "media size unreadable";
+        return false;
+    }
+    if (outSize) *outSize = (uint64_t)size;
+
+    if (!entry) {
+        outNote = "not in manifest; size " + std::to_string(size);
+        return true;
+    }
+
+    if (fullVerify) {
+        std::string hex;
+        if (!Sha256::file(filePath.c_str(), hex)) {
+            outNote = "hash read failed";
+            return false;
+        }
+        if (hex != entry->fullHash) {
+            outNote = "full hash mismatch - re-run tools/prepare_media.ps1";
+            return false;
+        }
+        if (outHash) *outHash = hex;
+    } else {
+        std::string hex;
+        uint64_t qsize = 0;
+        if (!Sha256::quickFile(filePath.c_str(), 256 * 1024, hex, &qsize)) {
+            outNote = "quick hash read failed";
+            return false;
+        }
+        if (qsize != entry->size) {
+            outNote = "size mismatch - wrong or truncated media file";
+            return false;
+        }
+        if (entry->quickHash.size() == 64 && hex != entry->quickHash) {
+            outNote = "integrity check failed - wrong media file";
+            return false;
+        }
+        if (outHash) *outHash = hex;
+    }
+
+    outNote = "OK";
+    return true;
+}
+
 void GameRegistry::resolveMedia(GameConfig& cfg, bool fullVerify) {
     // The SD layout is <app dir>/data/media/... (build_and_deploy.ps1 stages
     // it there); /vol/content fallback covers fully-packed builds.
@@ -101,69 +187,10 @@ void GameRegistry::resolveMedia(GameConfig& cfg, bool fullVerify) {
         return;
     }
 
-    if (!manifestLoaded_) {
-        // No bundled manifest: accept by existence, note it in the log.
-        cfg.ready = true;
-        cfg.statusNote = "manifest missing; existence check only";
-        return;
-    }
-
-    // Look up the expected digest+size by relpath as written in the manifest
-    // (manifest paths are relative to the media/ dir).
     std::string wantRel = cfg.id + "/" + cfg.media;
-    const ManifestEntry* entry = nullptr;
-    for (const auto& m : manifest_) {
-        if (m.first == wantRel) { entry = &m.second; break; }
-    }
-
-    FILE* f = fopen(cfg.mediaPath.c_str(), "rb");
-    if (!f) {
-        cfg.statusNote = "media not readable";
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fclose(f);
-
-    if (!entry) {
-        // File exists but this build's manifest doesn't know it.
-        cfg.ready = true;
-        cfg.statusNote = "not in manifest; size " + std::to_string(size);
-        return;
-    }
-
-    if (fullVerify) {
-        std::string hex;
-        if (!Sha256::file(cfg.mediaPath.c_str(), hex)) {
-            cfg.statusNote = "hash read failed";
-            return;
-        }
-        if (hex != entry->fullHash) {
-            cfg.statusNote = "full hash mismatch - re-run tools/prepare_media.ps1";
-            return;
-        }
-        cfg.mediaQuickHash = hex;
-    } else {
-        std::string hex;
-        uint64_t qsize = 0;
-        if (!Sha256::quickFile(cfg.mediaPath.c_str(), 256 * 1024, hex, &qsize)) {
-            cfg.statusNote = "quick hash read failed";
-            return;
-        }
-        if (qsize != entry->size) {
-            cfg.statusNote = "size mismatch - wrong or truncated media file";
-            return;
-        }
-        if (entry->quickHash.size() == 64 && hex != entry->quickHash) {
-            cfg.statusNote = "integrity check failed - wrong media file";
-            return;
-        }
-        cfg.mediaQuickHash = hex;
-    }
-
-    cfg.mediaSize = (uint64_t)size;
-    cfg.ready = true;
-    cfg.statusNote = "OK";
+    cfg.ready = verifyFileAgainstManifest(cfg.mediaPath, wantRel, fullVerify,
+                                          &cfg.mediaSize, &cfg.mediaQuickHash,
+                                          cfg.statusNote);
 }
 
 int GameRegistry::load(bool fullVerify) {
@@ -222,11 +249,22 @@ int GameRegistry::load(bool fullVerify) {
         games_.push_back(cfg);
     }
 
-    // Common segments.
+    // Common segments (also checked against the manifest when present).
     introMediaPath = ResolveMediaPath("data/media/common/intro.mpg");
     menuMediaPath  = ResolveMediaPath("data/media/common/menu.mpg");
-    commonReady = !introMediaPath.empty() && !menuMediaPath.empty();
-    commonStatusNote = commonReady ? "OK" : "intro/menu media missing on SD card";
+    std::string introNote = "missing", menuNote = "missing";
+    bool introOk = !introMediaPath.empty() &&
+                   verifyFileAgainstManifest(introMediaPath, "common/intro.mpg",
+                                             fullVerify, nullptr, nullptr, introNote);
+    bool menuOk  = !menuMediaPath.empty() &&
+                   verifyFileAgainstManifest(menuMediaPath, "common/menu.mpg",
+                                             fullVerify, nullptr, nullptr, menuNote);
+    commonReady = introOk && menuOk;
+    if (commonReady) {
+        commonStatusNote = "OK";
+    } else {
+        commonStatusNote = "intro=" + introNote + ", menu=" + menuNote;
+    }
     KLAXON_LOG("common media: intro=%s menu=%s (%s)",
                introMediaPath.empty() ? "(missing)" : introMediaPath.c_str(),
                menuMediaPath.empty() ? "(missing)" : menuMediaPath.c_str(),

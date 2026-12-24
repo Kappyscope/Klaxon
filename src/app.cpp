@@ -1,8 +1,9 @@
 #include "app.hpp"
 
+#include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 
 #include <SDL_image.h>
 #include <SDL_ttf.h>
@@ -13,13 +14,13 @@
 // ---------------------------------------------------------------------------
 // Screen constants
 // ---------------------------------------------------------------------------
-static const int SCREEN_W = 1280;
-static const int SCREEN_H = 720;
+static const int   SCREEN_W = 1280;
+static const int   SCREEN_H = 720;
 static const float GAME_OVER_SECONDS = 8.0f;
 
-// The Singe title jingle: "Action Max" sting, then "A Steady Aim is Critical".
-// Chaining happens in update() by polling the mixer's finish flag (there is no
-// SDL_mixer callback any more).
+// Card strip geometry shared between updateGameSelect() and renderGameSelect().
+static const int kCardW = 210;
+static const int kCardH = 300;
 
 // ---------------------------------------------------------------------------
 // Init
@@ -37,16 +38,18 @@ void App::loadSettings() {
         if (eq == std::string::npos) continue;
         std::string key = Trim(s.substr(0, eq));
         std::string val = Trim(s.substr(eq + 1));
-        if (key == "aim_flip_y")      aimFlipY_   = (val == "1" || val == "true");
-        else if (key == "video_dar_4_3")   videoDar43_ = (val == "1" || val == "true");
-        else if (key == "full_media_verify") fullVerify_ = (val == "1" || val == "true");
-        else if (key == "audio") audioEnabled_ = !(val == "0" || val == "false");
-        else if (key == "title_level") titleLevel_ = ParseIntDefault(val, 9);
-        else if (key == "autoplay") autoplay_ = (val == "1" || val == "true");
-        else if (key == "dumpframe") dumpFrame_ = ParseIntDefault(val, -1);
-        else if (key == "video_static") videoStatic_ = !(val == "0" || val == "false");
-        else if (key == "video_mode") videoMode_ = ParseIntDefault(val, 0);
-        else if (key == "logo") useLogo_ = !(val == "0" || val == "false");
+        if (key.empty() || key[0] == '#') continue;
+
+        if      (key == "aim_flip_y")        aimFlipY_     = (val == "1" || val == "true");
+        else if (key == "video_dar_4_3")     videoDar43_   = (val == "1" || val == "true");
+        else if (key == "full_media_verify") fullVerify_   = (val == "1" || val == "true");
+        else if (key == "audio")             audioEnabled_ = !(val == "0" || val == "false");
+        else if (key == "title_level")       titleLevel_   = ParseIntDefault(val, 9);
+        else if (key == "autoplay")          autoplay_     = (val == "1" || val == "true");
+        else if (key == "dumpframe")         dumpFrame_    = ParseIntDefault(val, -1);
+        else if (key == "video_static")      videoStatic_  = !(val == "0" || val == "false");
+        else if (key == "video_mode")        videoMode_    = ParseIntDefault(val, 1);
+        else if (key == "logo")              useLogo_      = !(val == "0" || val == "false");
     }
     fclose(f);
 }
@@ -73,8 +76,7 @@ void App::stageSounds() {
 
 void App::decodeSounds() {
     // Pure memory work: done BEFORE the audio device exists, because allocating
-    // while a device is open has crashed the console repeatedly.  The rate is
-    // what we ask the device for; registerSounds() verifies it actually got it.
+    // while a device is open has crashed the console repeatedly.
     const uint32_t devRate = 48000;
     KLAXON_LOG("decodeSounds: begin (target %u Hz, pre-audio)", devRate);
 
@@ -93,7 +95,7 @@ void App::decodeSounds() {
         }
         KLAXON_LOG("sfx[%d]: decoded %u frames", i, clip->frames);
         sndClips_.push_back(std::move(clip));
-        clipSlots_[sndClips_.size() - 1] = i;   // remember which sound this is
+        clipSlots_[sndClips_.size() - 1] = i;
     }
     KLAXON_LOG("decodeSounds: done (%d clips)", (int)sndClips_.size());
 }
@@ -123,61 +125,92 @@ void App::registerSounds() {
                sndGunshot_, sndGoodHit_, sndBadHit_, sndGameOver_,
                sndGetReady_, sndActionMax_, sndSteadyAim_, sndSplash_);
 
-    // Audio starts LAST: from here on nothing may read files or allocate.
+    // Audio starts LAST: from here on nothing needs to read assets or build text.
     tape_.startAudio();
 }
 
-void App::warmTitleText() {
-    const SDL_Color orange = { 92, 160, 255, 255 };
-    const SDL_Color white  = { 235, 235, 240, 255 };
-    const SDL_Color amber  = { 92, 160, 255, 255 };
-    const SDL_Color gray   = { 176, 205, 245, 255 };
-    const SDL_Color dim    = { 150, 165, 195, 255 };
+void App::warmAllText() {
+    const SDL_Color accent   = {  92, 160, 255, 255 };
+    const SDL_Color paleBlue = { 176, 205, 245, 255 };
+    const SDL_Color white    = { 235, 235, 240, 255 };
+    const SDL_Color dim      = { 150, 165, 195, 255 };
+    const SDL_Color red      = { 255,  42,  42, 255 };
+    const SDL_Color missRed  = { 255,  80,  80, 255 };
+    const SDL_Color cardMiss = { 130,  60,  60, 255 };
+    const SDL_Color grayNote = { 170, 175, 185, 255 };
     int w = 0, h = 0;
 
-    hud_.textTexture("titlesub", "A C T I O N   M A X", hud_.fontBody(20), white, &w, &h);
-    hud_.textTexture("lastgametitle", "LAST GAME", hud_.fontBody(20), amber, &w, &h);
+    // 1) Dynamic numeric glyphs (DSEG7 score digits + 16px/20px stat digits).
+    hud_.warmDynamicGlyphs();
 
-    char lines[4][96];
-    snprintf(lines[0], sizeof(lines[0]), "Shots Fired: %d", lastShots_);
-    snprintf(lines[1], sizeof(lines[1]), "Good Hits:   %d", lastGood_);
-    snprintf(lines[2], sizeof(lines[2]), "Bad Hits:    %d", lastBad_);
-    snprintf(lines[3], sizeof(lines[3]), "Game Score:  %d (%d%%)", 0, 0);
-    for (int i = 0; i < 4; i++) {
-        std::string id = std::string("lg") + std::to_string(i);
-        hud_.textTexture(id, lines[i], hud_.fontBody(16), gray, &w, &h);
+    // 2) SPLASH
+    hud_.textTexture("wordmark",  "KLAXON", hud_.fontDisplay(96), accent, &w, &h);
+    hud_.textTexture("splashsub", "AN ACTION MAX EXPERIENCE",
+                     hud_.fontBody(16), dim, &w, &h);
+
+    // 3) TITLE
+    hud_.textTexture("titlesub",      "A C T I O N   M A X", hud_.fontBody(20), paleBlue, &w, &h);
+    hud_.textTexture("lastgametitle", "LAST GAME",           hud_.fontBody(20), accent, &w, &h);
+    hud_.textTexture("pullstart",     "PULL TRIGGER TO START", hud_.fontBody(20), accent, &w, &h);
+    hud_.textTexture("credit1",       "ScottD / Singe / DAPHNE", hud_.fontBody(16), dim, &w, &h);
+    hud_.textTexture("toast_quit",    "Hold - (Wiimote) to quit", hud_.fontBody(20), white, &w, &h);
+
+    // Stat row labels (16px paleBlue for TITLE, 20px white for GAME OVER)
+    hud_.textTexture("lglbl0", "Shots Fired: ", hud_.fontBody(16), paleBlue, &w, &h);
+    hud_.textTexture("lglbl1", "Good Hits:   ", hud_.fontBody(16), paleBlue, &w, &h);
+    hud_.textTexture("lglbl2", "Bad Hits:    ", hud_.fontBody(16), paleBlue, &w, &h);
+    hud_.textTexture("lglbl3", "Game Score:  ", hud_.fontBody(16), paleBlue, &w, &h);
+
+    hud_.textTexture("golbl0", "Shots Fired: ", hud_.fontBody(20), white, &w, &h);
+    hud_.textTexture("golbl1", "Good Hits:   ", hud_.fontBody(20), white, &w, &h);
+    hud_.textTexture("golbl2", "Bad Hits:    ", hud_.fontBody(20), white, &w, &h);
+    hud_.textTexture("golbl3", "Game Score:  ", hud_.fontBody(20), white, &w, &h);
+
+    // 4) GAME_SELECT
+    hud_.textTexture("selecthead",   "SELECT GAME", hud_.fontDisplay(48), accent, &w, &h);
+    hud_.textTexture("missing",      "MEDIA MISSING", hud_.fontBody(16), missRed, &w, &h);
+    hud_.textTexture("toast_select", "AIM at a game - PULL B to play",
+                     hud_.fontBody(20), white, &w, &h);
+    for (size_t i = 0; i < registry_.games().size() && i < 5; i++) {
+        const GameConfig& cfg = registry_.games()[i];
+        SDL_Color tc = cfg.ready ? white : cardMiss;
+        hud_.textTexture("cardtitle" + std::to_string(i), cfg.title.c_str(),
+                         hud_.fontBody(16), tc, &w, &h);
+        hud_.textTexture("gotitle" + std::to_string(i), cfg.title.c_str(),
+                         hud_.fontBody(20), white, &w, &h);
     }
 
-    hud_.textTexture("pullstart", "PULL TRIGGER TO START", hud_.fontBody(20),
-                     amber, &w, &h);
-    hud_.textTexture("credit1", "ScottD / Singe / DAPHNE",
-                     hud_.fontBody(16), dim, &w, &h);
-    hud_.textTexture("credit2", "Emulation: Singe / DAPHNE",
-                     hud_.fontBody(16), dim, &w, &h);
-    hud_.textTexture("toast", "Hold - (Wiimote) to quit", hud_.fontBody(20),
-                     white, &w, &h);
+    // 5) INTRO
+    hud_.textTexture("getready", "GET READY!", hud_.fontDisplay(48), accent, &w, &h);
 
-    // HUD widgets: score box, ten digits and the ammo label are built here so
-    // the run loop never creates a texture (unreliable once audio is live).
-    const SDL_Color ledRed = { 255, 42, 42, 255 };
-    const SDL_Color hudGray = { 150, 155, 165, 255 };
-    hud_.textTexture("scorelabel", "SCORE", hud_.fontBody(16), amber, &w, &h);
-    for (int d = 0; d < 10; d++) {
-        char key[12];
-        snprintf(key, sizeof(key), "digit%d", d);
-        char txt[2] = { (char)('0' + d), 0 };
-        hud_.textTexture(key, txt, hud_.fontDigits(), ledRed, &w, &h);
+    // 6) GAME_OVER
+    hud_.textTexture("gameover", "GAME OVER",          hud_.fontDisplay(96), red, &w, &h);
+    hud_.textTexture("gocont",   "PULL B TO CONTINUE", hud_.fontBody(20), accent, &w, &h);
+
+    // 7) NO_MEDIA
+    hud_.textTexture("nomedia", "NO READY GAMES", hud_.fontDisplay(48), missRed, &w, &h);
+    hud_.textTexture("noline1",
+                     "Copy the tape media to <SD>:/wiiu/apps/Klaxon-ActionMax/data/media/",
+                     hud_.fontBody(16), grayNote, &w, &h);
+    hud_.textTexture("noline2",
+                     "Get the tapes from archive.org and run tools/prepare_media.ps1 (see README).",
+                     hud_.fontBody(16), grayNote, &w, &h);
+    for (size_t i = 0; i < registry_.games().size() && i < 5; i++) {
+        const GameConfig& g = registry_.games()[i];
+        std::string line = g.id + ": " + g.statusNote;
+        hud_.textTexture("nogame" + std::to_string(i), line.c_str(),
+                         hud_.fontBody(16), grayNote, &w, &h);
     }
-    hud_.textTexture("digitsign", "-", hud_.fontDigits(), ledRed, &w, &h);
-    hud_.textTexture("ammolabel", "AMMO", hud_.fontBody(16), hudGray, &w, &h);
-    KLAXON_LOG("hud: title text warmed (no texture creation after audio starts)");
+    if (!registry_.commonReady) {
+        std::string cline = "common: " + registry_.commonStatusNote;
+        hud_.textTexture("nocommon", cline.c_str(), hud_.fontBody(16), missRed, &w, &h);
+    }
+
+    KLAXON_LOG("hud: all UI text & dynamic glyphs pre-warmed (zero mid-run font allocs)");
 }
 
 void App::preloadTextures() {
-    // Box arts only.  The five 1280x720 background stills are no longer drawn
-    // anywhere (the title uses a flat field), and keeping them resident cost
-    // ~18 MB of texture memory - enough to starve the video texture and, once
-    // the logo was added, to crash the console.  They are not loaded at all.
+    // Box arts only (title background stills are not drawn).
     for (size_t i = 0; i < registry_.games().size() && i < 5; i++) {
         const GameConfig& cfg = registry_.games()[i];
         std::string artPath = ResolveAssetPath("assets/sprites/sprite_" + cfg.id + ".png");
@@ -191,8 +224,9 @@ bool App::init() {
     KLAXON_LOG("=== app init begin ===");
 
     loadSettings();
-    KLAXON_LOG("settings: aim_flip_y=%d video_dar_4_3=%d full_verify=%d audio=%d",
-               (int)aimFlipY_, (int)videoDar43_, (int)fullVerify_, (int)audioEnabled_);
+    KLAXON_LOG("settings: aim_flip_y=%d video_dar_4_3=%d full_verify=%d audio=%d video_mode=%d",
+               (int)aimFlipY_, (int)videoDar43_, (int)fullVerify_,
+               (int)audioEnabled_, videoMode_);
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         KLAXON_LOG("SDL_Init(VIDEO) FAILED: %s", SDL_GetError());
@@ -234,20 +268,16 @@ bool App::init() {
 
     // All asset file reads happen BEFORE the audio stack and decode thread
     // start: on hardware, file reads hang once SDL's audio thread is live.
-    // Fonts/textures land in memory here; WAV files are staged as raw bytes.
     input_.init();
     hud_.init(renderer_);
     stageSounds();
     preloadTextures();
 
-    // Every texture the title screen needs is built BEFORE the audio device
-    // opens: creating textures while the mixer callback runs has crashed both
-    // Cemu (host AV) and the console.  Same rule as the file reads.
-    warmTitleText();
+    // Pre-warm EVERY static text texture and dynamic numeric glyph across all
+    // screens BEFORE opening the audio device.
+    warmAllText();
 
-    // SFX decoding is pure memory work and needs no device: do it BEFORE the
-    // audio stack exists (allocating after the device opens has crashed the
-    // console).  Decoded to the rate we ask the device for (48 kHz).
+    // Decode WAV SFX purely in memory before the audio device exists.
     decodeSounds();
 
     // Audio device + decode thread LAST, after every file read and allocation.
@@ -279,26 +309,16 @@ void App::shutdown() {
 
     KLAXON_LOG("shutdown: begin");
 
-    tape_.shutdown();   // decode thread only; touches no audio-device calls
+    tape_.shutdown();   // safe even if tape_.init() never ran
 
-    // Watchdog: if the ProcUI/GX2 teardown below stalls (it has, repeatedly),
-    // the console is left staring at the Wii U Menu transition screen forever.
-    // Five seconds is plenty for a healthy handshake, so anything after that
-    // means we force the process down and let the OS take the screen back.
+    // Watchdog: if the ProcUI/GX2 teardown below stalls, force the process down
+    // after 5 seconds so the OS takes the screen back.
     pthread_t dog;
     if (pthread_create(&dog, nullptr, &App::shutdownWatchdog, nullptr) == 0) {
         pthread_detach(dog);
         KLAXON_LOG("shutdown: watchdog armed (5 s)");
     }
 
-    // NOTE: do NOT call SYSLaunchMenu() here.  Hardware log shows it never
-    // returns when the OS already requested the exit (HOME -> Close Software);
-    // the OS already knows where to go, it is waiting for this process to end.
-    // (The App Store calls it because it exits from its own UI, not from an
-    // OS-initiated exit.)
-
-    // Chesto's teardown order (DrawUtils::CST_DrawExit), minus the parts that
-    // have hung on this stack.
     KLAXON_LOG("shutdown: SDL video quit");
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 
@@ -310,11 +330,9 @@ void App::shutdown() {
     }
 
     KLAXON_LOG("shutdown: done - exiting process now");
+    LogClose();
 
-    // Leave immediately: the C runtime teardown and App's destructors have hung
-    // here before (a second TapePlayer::shutdown() taking a lock the abandoned
-    // decode thread still held), which keeps the process alive and the console
-    // on the transition screen.  The OS only needs the process gone.
+    // Leave immediately: avoids destructor/CRT lockup on abandoned threads.
     _exit(0);
 }
 
@@ -324,6 +342,7 @@ void* App::shutdownWatchdog(void*) {
     ts.tv_nsec = 0;
     nanosleep(&ts, nullptr);
     KLAXON_LOG("shutdown: handshake stalled - forcing exit");
+    LogClose();
     _exit(0);
     return nullptr;
 }
@@ -334,13 +353,15 @@ void* App::shutdownWatchdog(void*) {
 
 void App::enterTitle() {
     tape_.stop();
+    hasVideoFrame_ = false;
+    menuTapePending_ = false;
     state_ = AppState::TITLE;
     stateTime_ = 0.0f;
     inputLock_ = 0.30f;
     activeGame_ = -1;
     KLAXON_LOG("-> TITLE");
 
-    // Title jingle once per title visit (Singe: on stateSetup).
+    // Title jingle once when boot splash jingle wasn't played.
     if (!titleJingleDone_ && sndActionMax_ >= 0) {
         tape_.playSfx(sndActionMax_);
         actionMaxId_ = sndActionMax_;
@@ -349,49 +370,54 @@ void App::enterTitle() {
     }
 }
 
-void App::startSelectedGameIntro(bool limited) {
+void App::startSelectedGameIntro() {
+    if (selectedGame_ < 0 || selectedGame_ >= (int)registry_.games().size()) return;
     const GameConfig& cfg = registry_.games()[selectedGame_];
-    (void)limited;   // no game-type choice on the real Action Max
-    limitedMode_ = false;
 
     GamePlayfield pf;
     pf.highThreshold = cfg.highThreshold;
     pf.lowThreshold  = cfg.lowThreshold;
-    pf.sensorX = cfg.sensorX;
-    pf.sensorY = cfg.sensorY;
-    pf.sensorLeft = cfg.sensorLeft;
-    pf.sensorTop  = cfg.sensorTop;
+    pf.sensorX       = cfg.sensorX;
+    pf.sensorY       = cfg.sensorY;
+    pf.sensorLeft    = cfg.sensorLeft;
+    pf.sensorTop     = cfg.sensorTop;
     detector_.beginGame(pf);
 
     activeGame_ = selectedGame_;
-    lastShots_ = lastGood_ = lastBad_ = 0;
+    hasVideoFrame_ = false;
+    hitLightTimer_ = 0.0f;
 
     tape_.startIntro(registry_.introMediaPath, cfg.lengthIntro);
     if (sndGetReady_ >= 0) tape_.playSfx(sndGetReady_);
     state_ = AppState::INTRO;
     stateTime_ = 0.0f;
     inputLock_ = 0.40f;
-    KLAXON_LOG("intro: %s (limited=%d)", cfg.title.c_str(), (int)limited);
-    KLAXON_LOG("game start: %s score reset to 0", cfg.title.c_str());
+    KLAXON_LOG("intro: %s (score reset to 0)", cfg.title.c_str());
     lastScoreLogged_ = 0;
 }
 
-void App::finishGame(bool outOfAmmo) {
-    const GameConfig& cfg = registry_.games()[activeGame_];
+void App::finishGame() {
+    const GameConfig* cfg = (activeGame_ >= 0 &&
+                             activeGame_ < (int)registry_.games().size())
+                                ? &registry_.games()[activeGame_]
+                                : nullptr;
     lastShots_ = detector_.shotsFired();
     lastGood_  = detector_.shotsGood();
     lastBad_   = detector_.shotsBad();
 
-    KLAXON_LOG("game over: %s shots=%d good=%d bad=%d (outOfAmmo=%d)",
-               cfg.title.c_str(), lastShots_, lastGood_, lastBad_,
-               (int)outOfAmmo);
+    KLAXON_LOG("game over: %s shots=%d good=%d bad=%d score=%d",
+               cfg ? cfg->title.c_str() : "(none)",
+               lastShots_, lastGood_, lastBad_, detector_.score());
 
-    if (outOfAmmo && sndGameOver_ >= 0) tape_.playSfx(sndGameOver_);
-    KLAXON_LOG("game over: sting queued");
+    if (sndGameOver_ >= 0) {
+        tape_.playSfx(sndGameOver_);
+        KLAXON_LOG("game over: sting queued");
+    }
 
-    // Opening the menu tape allocates a whole new pl_mpeg instance; doing it in
-    // the same frame as the sting + a brand-new screen is what preceded the
-    // crash.  Deferred to the next GAME_OVER update so it is isolated.
+    // Stop the finished gameplay segment cleanly and defer opening the menu
+    // loop by 0.25 s so the audio sting + screen transition settle first.
+    tape_.stop();
+    hasVideoFrame_ = false;
     menuTapePending_ = !registry_.menuMediaPath.empty();
     state_ = AppState::GAME_OVER;
     stateTime_ = 0.0f;
@@ -406,10 +432,6 @@ void App::ensureVideoTexture(int w, int h) {
     if (texVideo_)  { SDL_DestroyTexture(texVideo_);  texVideo_ = nullptr; }
     if (texVideo2_) { SDL_DestroyTexture(texVideo2_); texVideo2_ = nullptr; }
 
-    // This renderer only copes with textures up to 512 px wide: the 700 px
-    // logo crashed the console on the splash, while every smaller texture
-    // works.  Tiling is implemented but left OFF for video until the logo
-    // change is confirmed on hardware (one variable at a time).
     tileCount_ = (w > 1024) ? 2 : 1;
     tileW_     = (tileCount_ == 2) ? ((w + 1) / 2) : w;
 
@@ -435,146 +457,46 @@ void App::ensureVideoTexture(int w, int h) {
 }
 
 // ---------------------------------------------------------------------------
-// Tape frame consumption (video texture + shot logic)
+// Aiming & Tape frame consumption (FIFO hit logic + single texture upload)
 // ---------------------------------------------------------------------------
+
+void App::aimScreenCoords(float* sx, float* sy) const {
+    const InputManager::State& in = input_.state();
+    float ax = in.aimX;
+    float ay = aimFlipY_ ? (1.0f - in.aimY) : in.aimY;
+    *sx = ax * (float)SCREEN_W;
+    *sy = ay * (float)SCREEN_H;
+}
 
 void App::aimToOverlay(int* ox, int* oy) const {
     const InputManager::State& in = input_.state();
-    float ax = in.aimX;
-    float ay = in.aimY;
-    if (aimFlipY_) ay = 1.0f - ay;
+    if (!in.aiming) {
+        // Pointing away from the sensor bar -> cleanly off-screen (PIXEL_UNKNOWN).
+        *ox = -1;
+        *oy = -1;
+        return;
+    }
+
+    float sx = 0.0f, sy = 0.0f;
+    aimScreenCoords(&sx, &sy);
 
     SDL_Rect vr;
     videoRect(&vr);
     // Screen -> video pixels -> Singe overlay (360x240, video is 2x overlay).
-    int vx = (int)((ax * SCREEN_W - vr.x) * 720 / (float)vr.w);
-    int vy = (int)((ay * SCREEN_H - vr.y) * 480 / (float)vr.h);
-    *ox = vx / 2;
-    *oy = vy / 2;
+    // Use floorf() so negative coordinates inside the left pillarbox remain
+    // strictly negative instead of truncating toward zero.
+    float fx = (sx - (float)vr.x) * (float)OVERLAY_W / (float)vr.w;
+    float fy = (sy - (float)vr.y) * (float)OVERLAY_H / (float)vr.h;
+    *ox = (int)std::floor(fx);
+    *oy = (int)std::floor(fy);
 }
 
 void App::consumeTapeFrames() {
+    // 1) Drain every unread decoded frame in chronological FIFO order so
+    //    HitDetector sees exact consecutive sensor-patch flips.
+    bool gotFrame = false;
     while (tape_.pollFrame()) {
-        const int frameW = tape_.frame().width;
-        const int frameH = tape_.frame().height;
-        const uint8_t* src = tape_.frame().rgba;
-
-        // This renderer only displays textures up to 512 px wide: proven on
-        // hardware (the 700 px logo crashed, the 720 px video never appeared).
-        // Tapes are 720x480, so downscale to 360x240 before uploading.
-        int vw = frameW, vh = frameH;
-        if (src && frameW > 512) {
-            vw = 360;
-            vh = (int)((long long)frameH * vw / frameW);
-            if (vh < 1) vh = 1;
-        }
-
-        // Always stage through vScaled_ with an OPAQUE alpha byte: pl_mpeg's
-        // converters write only R,G,B and leave alpha uninitialised (usually 0),
-        // and the Wii U pixel shader multiplies the sample by its alpha - which
-        // is why every frame uploaded "fine" and drew nothing.
-        if (src && vw > 0 && vh > 0) {
-            const size_t need = (size_t)vw * vh * 4;
-            if (vScaled_.size() != need) vScaled_.resize(need);
-            for (int y = 0; y < vh; y++) {
-                const int sy = (int)((long long)y * frameH / vh);
-                const uint8_t* srow = src + (size_t)sy * frameW * 4;
-                uint8_t* drow = vScaled_.data() + (size_t)y * vw * 4;
-                for (int x = 0; x < vw; x++) {
-                    const int sx = (int)((long long)x * frameW / vw);
-                    const uint8_t* p = srow + (size_t)sx * 4;
-                    drow[x * 4 + 0] = p[0];
-                    drow[x * 4 + 1] = p[1];
-                    drow[x * 4 + 2] = p[2];
-                    drow[x * 4 + 3] = 255;
-                }
-            }
-            src = vScaled_.data();
-        }
-
-        ensureVideoTexture(vw, vh);
-        if (texVideo_ && src) {
-            int rc = 0;
-
-            for (int t = 0; t < tileCount_; t++) {
-                const int tw = (t == 0) ? tileW_ : (vw - tileW_);
-                const uint8_t* base = src + (size_t)t * tileW_ * 4;
-                SDL_Texture* tex = (t == 0) ? texVideo_ : texVideo2_;
-                if (!tex || tw <= 0) { rc = -1; continue; }
-
-                if (videoMode_ == 1) {
-                    // Rebuild from a surface: the path every working text/PNG
-                    // texture uses.  Pitch is the FULL frame width, so each
-                    // tile is a window into the same rows.
-                    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormatFrom(
-                        (void*)base, tw, vh, 32, vw * 4, SDL_PIXELFORMAT_RGBA32);
-                    if (!s) { rc = -1; continue; }
-                    SDL_Texture* nt = SDL_CreateTextureFromSurface(renderer_, s);
-                    SDL_FreeSurface(s);
-                    if (!nt) { rc = -1; continue; }
-                    SDL_SetTextureBlendMode(nt, SDL_BLENDMODE_BLEND);
-                    SDL_DestroyTexture(tex);
-                    if (t == 0) texVideo_ = nt; else texVideo2_ = nt;
-                } else if (videoMode_ == 2) {
-                    void* px = nullptr;
-                    int pitch = 0;
-                    if (SDL_LockTexture(tex, nullptr, &px, &pitch) != 0) { rc = -1; continue; }
-                    for (int y = 0; y < vh; y++) {
-                        SDL_memcpy((uint8_t*)px + (size_t)y * pitch,
-                                   base + (size_t)y * vw * 4, (size_t)tw * 4);
-                    }
-                    SDL_UnlockTexture(tex);
-                } else {
-                    SDL_Rect r = { 0, 0, tw, vh };
-                    if (SDL_UpdateTexture(tex, &r, base, vw * 4) != 0) rc = -1;
-                }
-            }
-
-            if (rc != 0 && videoMode_ == 0) {
-                KLAXON_LOG("video: update failed (%s) - trying surface mode",
-                           SDL_GetError());
-                videoMode_ = 1;
-            }
-            // Numeric proof of the video path (no screenshots needed): the
-            // centre and quarter points of the decoded frame.
-            if (videoDbg_ < 6 || (videoDbg_ % 30) == 0) {
-                const uint8_t* p  = tape_.frame().rgba;
-                const uint8_t* c1 = p + ((size_t)(frameH / 2) * frameW + (frameW / 2)) * 4;
-                // Mean + peak luminance over the frame: proves whether a dark
-                // screen is dark CONTENT or a dead video path.
-                uint64_t sum = 0;
-                int peak = 0;
-                for (size_t i = 0; i < (size_t)frameW * frameH; i += 7) {
-                    int lum = (p[i * 4] * 30 + p[i * 4 + 1] * 59 + p[i * 4 + 2] * 11) / 100;
-                    sum += (uint64_t)lum;
-                    if (lum > peak) peak = lum;
-                }
-                int mean = (int)(sum / (((size_t)frameW * frameH) / 7 + 1));
-                KLAXON_LOG("video[%d] %dx%d->%dx%d upd=%d mid=%d,%d,%d mean=%d peak=%d",
-                           videoDbg_, frameW, frameH, vw, vh, rc,
-                           c1[0], c1[1], c1[2], mean, peak);
-            }
-            // Optional single-frame dump of the DECODED buffer (never the
-            // screen): config dumpframe=N.
-            if (dumpFrame_ >= 0 && !dumped_ && videoDbg_ == dumpFrame_) {
-                std::string path = ResolveAssetPath("frame.ppm");
-                if (path.empty()) path = "/vol/external01/wiiu/apps/Klaxon-ActionMax/frame.ppm";
-                FILE* f = fopen(path.c_str(), "wb");
-                if (f) {
-                    fprintf(f, "P6\n%d %d\n255\n", frameW, frameH);
-                    const uint8_t* p = tape_.frame().rgba;
-                    for (int i = 0; i < frameW * frameH; i++) {
-                        fputc(p[i * 4], f); fputc(p[i * 4 + 1], f); fputc(p[i * 4 + 2], f);
-                    }
-                    fclose(f);
-                    KLAXON_LOG("video: frame %d dumped to %s", videoDbg_, path.c_str());
-                }
-                dumped_ = true;
-            }
-            videoDbg_++;
-        } else if (videoDbg_ < 6) {
-            KLAXON_LOG("video[%d] no texture or no frame buffer", videoDbg_++);
-        }
+        gotFrame = true;
 
         if (state_ == AppState::PLAYING && activeGame_ >= 0) {
             int ox = 0, oy = 0;
@@ -582,8 +504,6 @@ void App::consumeTapeFrames() {
             ShotDecision d = detector_.onFrame(&TapePlayer::pixelProbe,
                                                &tape_, ox, oy);
             if (d != SHOT_NONE) {
-                // Every decision (or junk) logs what the detector actually saw:
-                // overlay coords into the 360x240 space and the RGB it sampled.
                 int pr = 0, pg = 0, pb = 0;
                 TapePlayer::pixelProbe(&tape_, ox, oy, &pr, &pg, &pb);
                 KLAXON_LOG("shot: aim=(%d,%d) rgb=%d,%d,%d decision=%d score=%d",
@@ -597,6 +517,120 @@ void App::consumeTapeFrames() {
             }
         }
     }
+
+    if (!gotFrame) return;
+
+    // 2) Upload ONLY the newest frame consumed this tick to the GPU texture.
+    const int frameW = tape_.frame().width;
+    const int frameH = tape_.frame().height;
+    const uint8_t* src = tape_.frame().rgba;
+    if (!src || frameW <= 0 || frameH <= 0) return;
+
+    // Downscale 720x480 -> 360x240 to stay under the Wii U renderer's 512 px
+    // texture width limit, and force alpha = 255 (pl_mpeg leaves alpha untouched).
+    int vw = frameW, vh = frameH;
+    if (frameW > 512) {
+        vw = 360;
+        vh = (int)((long long)frameH * vw / frameW);
+        if (vh < 1) vh = 1;
+    }
+
+    const size_t need = (size_t)vw * vh * 4;
+    if (vScaled_.size() != need) vScaled_.resize(need);
+    for (int y = 0; y < vh; y++) {
+        const int sy = (int)((long long)y * frameH / vh);
+        const uint8_t* srow = src + (size_t)sy * frameW * 4;
+        uint8_t* drow = vScaled_.data() + (size_t)y * vw * 4;
+        for (int x = 0; x < vw; x++) {
+            const int sx = (int)((long long)x * frameW / vw);
+            const uint8_t* p = srow + (size_t)sx * 4;
+            drow[x * 4 + 0] = p[0];
+            drow[x * 4 + 1] = p[1];
+            drow[x * 4 + 2] = p[2];
+            drow[x * 4 + 3] = 255;
+        }
+    }
+    src = vScaled_.data();
+
+    ensureVideoTexture(vw, vh);
+    if (texVideo_) {
+        int rc = 0;
+
+        for (int t = 0; t < tileCount_; t++) {
+            const int tw = (t == 0) ? tileW_ : (vw - tileW_);
+            const uint8_t* base = src + (size_t)t * tileW_ * 4;
+            SDL_Texture* tex = (t == 0) ? texVideo_ : texVideo2_;
+            if (!tex || tw <= 0) { rc = -1; continue; }
+
+            if (videoMode_ == 1) {
+                SDL_Surface* s = SDL_CreateRGBSurfaceWithFormatFrom(
+                    (void*)base, tw, vh, 32, vw * 4, SDL_PIXELFORMAT_RGBA32);
+                if (!s) { rc = -1; continue; }
+                SDL_Texture* nt = SDL_CreateTextureFromSurface(renderer_, s);
+                SDL_FreeSurface(s);
+                if (!nt) { rc = -1; continue; }
+                SDL_SetTextureBlendMode(nt, SDL_BLENDMODE_BLEND);
+                SDL_DestroyTexture(tex);
+                if (t == 0) texVideo_ = nt; else texVideo2_ = nt;
+            } else if (videoMode_ == 2) {
+                void* px = nullptr;
+                int pitch = 0;
+                if (SDL_LockTexture(tex, nullptr, &px, &pitch) != 0) { rc = -1; continue; }
+                for (int y = 0; y < vh; y++) {
+                    SDL_memcpy((uint8_t*)px + (size_t)y * pitch,
+                               base + (size_t)y * vw * 4, (size_t)tw * 4);
+                }
+                SDL_UnlockTexture(tex);
+            } else {
+                SDL_Rect r = { 0, 0, tw, vh };
+                if (SDL_UpdateTexture(tex, &r, base, vw * 4) != 0) rc = -1;
+            }
+        }
+
+        if (rc != 0 && videoMode_ == 0) {
+            KLAXON_LOG("video: update failed (%s) - trying surface mode",
+                       SDL_GetError());
+            videoMode_ = 1;
+        }
+        hasVideoFrame_ = true;
+
+        // Log the first 6 frames and then every 300 frames (~10 s) to avoid
+        // periodic SD-card flush stalls during gameplay.
+        if (videoDbg_ < 6 || (videoDbg_ % 300) == 0) {
+            const uint8_t* p  = tape_.frame().rgba;
+            const uint8_t* c1 = p + ((size_t)(frameH / 2) * frameW + (frameW / 2)) * 4;
+            uint64_t sum = 0;
+            int peak = 0;
+            for (size_t i = 0; i < (size_t)frameW * frameH; i += 7) {
+                int lum = (p[i * 4] * 30 + p[i * 4 + 1] * 59 + p[i * 4 + 2] * 11) / 100;
+                sum += (uint64_t)lum;
+                if (lum > peak) peak = lum;
+            }
+            int mean = (int)(sum / (((size_t)frameW * frameH) / 7 + 1));
+            KLAXON_LOG("video[%d] %dx%d->%dx%d upd=%d mid=%d,%d,%d mean=%d peak=%d",
+                       videoDbg_, frameW, frameH, vw, vh, rc,
+                       c1[0], c1[1], c1[2], mean, peak);
+        }
+
+        if (dumpFrame_ >= 0 && !dumped_ && videoDbg_ == dumpFrame_) {
+            std::string path = ResolveAssetPath("frame.ppm");
+            if (path.empty()) path = "/vol/external01/wiiu/apps/Klaxon-ActionMax/frame.ppm";
+            FILE* f = fopen(path.c_str(), "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", frameW, frameH);
+                const uint8_t* p = tape_.frame().rgba;
+                for (int i = 0; i < frameW * frameH; i++) {
+                    fputc(p[i * 4], f); fputc(p[i * 4 + 1], f); fputc(p[i * 4 + 2], f);
+                }
+                fclose(f);
+                KLAXON_LOG("video: frame %d dumped to %s", videoDbg_, path.c_str());
+            }
+            dumped_ = true;
+        }
+        videoDbg_++;
+    } else if (videoDbg_ < 6) {
+        KLAXON_LOG("video[%d] no texture", videoDbg_++);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +640,8 @@ void App::consumeTapeFrames() {
 void App::run() {
     running_ = true;
     inForeground_ = true;
+    exitRequested_ = false;
+    exitWaitTime_ = 0.0f;
     Uint32 lastTicks = SDL_GetTicks();
 
     KLAXON_LOG("run: begin (state=%d)", (int)state_);
@@ -626,6 +662,7 @@ void App::run() {
                 case SDL_APP_WILLENTERFOREGROUND:
                 case SDL_APP_DIDENTERFOREGROUND:
                     inForeground_ = true;
+                    input_.resetHeld();
                     tape_.resume();
                     lastTicks = SDL_GetTicks();
                     break;
@@ -637,6 +674,7 @@ void App::run() {
                     } else if (ev.window.event == SDL_WINDOWEVENT_RESTORED ||
                                ev.window.event == SDL_WINDOWEVENT_SHOWN) {
                         inForeground_ = true;
+                        input_.resetHeld();
                         tape_.resume();
                         lastTicks = SDL_GetTicks();
                     }
@@ -647,20 +685,33 @@ void App::run() {
         }
         if (!running_) break;
 
+        Uint32 now = SDL_GetTicks();
+        float dt = (now - lastTicks) / 1000.0f;
+        if (dt > 0.1f) dt = 0.1f;
+        lastTicks = now;
+
+        // If the user triggered Hold "-" to quit, we issued SYSLaunchMenu()
+        // once and keep pumping SDL_PollEvent until ProcUI sends SDL_QUIT
+        // (with a 3 s fallback for emulators like Cemu that don't deliver it).
+        if (exitRequested_) {
+            exitWaitTime_ += dt;
+            if (exitWaitTime_ >= 3.0f) {
+                KLAXON_LOG("exit: SYSLaunchMenu timeout (3 s) - exiting directly");
+                running_ = false;
+                break;
+            }
+            SDL_Delay(5);
+            continue;
+        }
+
         // While the OS owns the display we must not touch the renderer.
         if (!inForeground_) {
             SDL_Delay(1);
             continue;
         }
 
-        Uint32 now = SDL_GetTicks();
-        float dt = (now - lastTicks) / 1000.0f;
-        if (dt > 0.1f) dt = 0.1f;
-        lastTicks = now;
         pulse_ += dt;
 
-        // Breadcrumbs for the first few frames: if the console dies here, the
-        // log names the exact stage instead of just going quiet.
         const bool trace = (frameCount_ < 4);
 
         if (trace) KLAXON_LOG("loop%u: input", frameCount_);
@@ -669,9 +720,12 @@ void App::run() {
                               frameCount_, (int)input_.state().aiming,
                               (int)input_.state().triggerPressed);
         if (input_.quitRequested()) {
-            KLAXON_LOG("quit gesture (hold -)");
-            running_ = false;
-            break;
+            KLAXON_LOG("quit gesture (hold -) -> requesting Wii U Menu via SYSLaunchMenu");
+            tape_.stop();
+            exitRequested_ = true;
+            exitWaitTime_ = 0.0f;
+            SYSLaunchMenu();
+            continue;
         }
 
         if (trace) KLAXON_LOG("loop%u: consume", frameCount_);
@@ -687,11 +741,12 @@ void App::run() {
         render();
         frameCount_++;
         if (trace) KLAXON_LOG("loop%u: render ok", frameCount_);
-        if (frameCount_ % 60 == 0) {
-            KLAXON_LOG("alive: frame %d state=%d underruns=%u dropped=%u "
+        if (frameCount_ % 300 == 0) {
+            KLAXON_LOG("alive: frame %d state=%d underruns=%u vdrop=%u adrop=%u "
                        "audioPeriods=%u voices=%d",
                        frameCount_, (int)state_,
                        tape_.audioUnderruns(), tape_.framesDropped(),
+                       tape_.audioDropped(),
                        tape_.audioPeriods(), tape_.activeVoices());
         }
     }
@@ -720,8 +775,7 @@ void App::update(float dt) {
         }
     }
 
-    // Leave-the-tape gesture (hold "-" briefly): back to the title from a
-    // playing tape, so the intro is never a trap.
+    // Leave-the-tape gesture (tap "-"): back to the title from a playing tape.
     if (input_.backRequested() &&
         (state_ == AppState::INTRO || state_ == AppState::PLAYING ||
          state_ == AppState::GAME_OVER)) {
@@ -731,10 +785,9 @@ void App::update(float dt) {
         return;
     }
 
-    // Title jingle chain: "Action Max" -> "A Steady Aim is Critical".
-    // (No SDL_mixer callback: the mixer sets a flag the last time it plays
-    // the clip, and we poll it here.)
-    if (actionMaxPlaying_ && tape_.sfxFinished(actionMaxId_)) {
+    // Title jingle chain: "Action Max" -> "A Steady Aim is Critical" (TITLE only).
+    if (actionMaxPlaying_ && state_ == AppState::TITLE &&
+        tape_.sfxFinished(actionMaxId_)) {
         if (sndSteadyAim_ >= 0) tape_.playSfx(sndSteadyAim_);
         actionMaxPlaying_ = false;
     }
@@ -748,7 +801,6 @@ void App::update(float dt) {
         case AppState::SPLASH:      updateSplash(dt); break;
         case AppState::TITLE:       updateTitle(dt); break;
         case AppState::GAME_SELECT: updateGameSelect(dt); break;
-        case AppState::GAME_TYPE:   updateGameType(dt); break;
         case AppState::INTRO:       updateIntro(dt); break;
         case AppState::PLAYING:     updatePlaying(dt); break;
         case AppState::GAME_OVER:   updateGameOver(dt); break;
@@ -766,6 +818,7 @@ void App::updateSplash(float) {
 
 void App::updateTitle(float) {
     if (triggerNow()) {
+        actionMaxPlaying_ = false;   // don't chain steady-aim over INTRO
         state_ = AppState::GAME_SELECT;
         stateTime_ = 0.0f;
         inputLock_ = 0.30f;   // one press must not blow through the menus
@@ -774,15 +827,26 @@ void App::updateTitle(float) {
 }
 
 void App::updateGameSelect(float) {
+    const int n = (int)registry_.games().size();
+    if (n <= 0) return;
+
     const InputManager::State& in = input_.state();
 
-    // Aim-driven highlight (gun-first UI), D-pad as backup.
-    int n = (int)registry_.games().size();
+    // Aim-driven highlight mapped directly to the rendered card strip geometry,
+    // with D-pad Left/Right as backup.
     if (in.aiming) {
-        int idx = (int)(in.aimX * (float)n * 1.15f) - 1;
+        float sx = 0.0f, sy = 0.0f;
+        aimScreenCoords(&sx, &sy);
+        (void)sy;
+        const int gap = (SCREEN_W - n * kCardW) / (n + 1);
+        const float stride = (float)(kCardW + gap);
+        int idx = (int)std::floor((sx - (float)gap * 0.5f) / stride);
         if (idx < 0) idx = 0;
         if (idx >= n) idx = n - 1;
         selectedGame_ = idx;
+    } else {
+        if (in.dpadLeft)  selectedGame_ = (selectedGame_ + n - 1) % n;
+        if (in.dpadRight) selectedGame_ = (selectedGame_ + 1) % n;
     }
 
     if (triggerNow()) {
@@ -790,20 +854,10 @@ void App::updateGameSelect(float) {
         if (!cfg.ready) {
             KLAXON_LOG("selected game not ready: %s (%s)",
                        cfg.id.c_str(), cfg.statusNote.c_str());
-            return;  // stay; the card is marked MISSING on screen
+            return;  // stay; the card is marked MEDIA MISSING on screen
         }
-        // The real Action Max has no game-type choice and no ammo limit: the
-        // tape just plays and the console scores hits.  Straight to the intro.
         KLAXON_LOG("-> INTRO (%s)", cfg.title.c_str());
-        startSelectedGameIntro(false);
-    }
-}
-
-void App::updateGameType(float) {
-    const InputManager::State& in = input_.state();
-    if (triggerNow()) {
-        bool limited = !in.aiming || in.aimX >= 0.5f;
-        startSelectedGameIntro(limited);
+        startSelectedGameIntro();
     }
 }
 
@@ -815,6 +869,7 @@ void App::updateIntro(float) {
     }
     if (tape_.phaseEnded()) {
         const GameConfig& cfg = registry_.games()[activeGame_];
+        hasVideoFrame_ = false;
         tape_.startGame(cfg.mediaPath, cfg.lengthGame);
         state_ = AppState::PLAYING;
         stateTime_ = 0.0f;
@@ -824,10 +879,15 @@ void App::updateIntro(float) {
 
 void App::updatePlaying(float dt) {
     (void)dt;
+    if (tape_.openFailed()) {
+        KLAXON_LOG("game tape failed to open - returning to TITLE");
+        enterTitle();
+        return;
+    }
+
     const InputManager::State& in = input_.state();
 
-    // Trace every score change: separates 'the counter really moved' from
-    // 'only the drawing flickered'.
+    // Trace every score change.
     const int sc = detector_.score();
     if (sc != lastScoreLogged_) {
         KLAXON_LOG("score: %d -> %d (good=%d bad=%d)", lastScoreLogged_, sc,
@@ -840,7 +900,9 @@ void App::updatePlaying(float dt) {
         int tox = 0, toy = 0;
         aimToOverlay(&tox, &toy);
         int tr = 0, tg = 0, tb = 0;
-        TapePlayer::pixelProbe(&tape_, tox, toy, &tr, &tg, &tb);
+        if (tox >= 0 && toy >= 0) {
+            TapePlayer::pixelProbe(&tape_, tox, toy, &tr, &tg, &tb);
+        }
         KLAXON_LOG("shot: trigger aim=(%d,%d) screen=(%.2f,%.2f) aiming=%d "
                    "rgb=%d,%d,%d",
                    tox, toy, in.aimX, in.aimY, (int)in.aiming, tr, tg, tb);
@@ -848,7 +910,7 @@ void App::updatePlaying(float dt) {
     }
 
     if (tape_.phaseEnded()) {
-        finishGame(false);
+        finishGame();
     }
 }
 
@@ -893,25 +955,8 @@ void App::videoRect(SDL_Rect* out) const {
     }
 }
 
-void App::drawBackgroundStills(const GameConfig& cfg, int cx, int cy, int w, int h) {
-    int idx = -1;
-    for (size_t i = 0; i < registry_.games().size(); i++) {
-        if (registry_.games()[i].id == cfg.id) { idx = (int)i; break; }
-    }
-    SDL_Texture* bg = (idx >= 0) ? texBg_[idx] : nullptr;
-    if (bg) {
-        SDL_Rect dst = { cx - w / 2, cy - h / 2, w, h };
-        SDL_SetTextureAlphaMod(bg, 120);
-        SDL_RenderCopy(renderer_, bg, nullptr, &dst);
-    } else if (idx >= 0 && texArt_[idx]) {
-        SDL_Rect dst = { cx - w / 4, cy - h / 4, w / 2, h / 2 };
-        SDL_SetTextureAlphaMod(texArt_[idx], 90);
-        SDL_RenderCopy(renderer_, texArt_[idx], nullptr, &dst);
-    }
-}
-
 void App::drawVideo(const SDL_Rect& vr) {
-    if (!texVideo_) return;
+    if (!hasVideoFrame_ || !texVideo_) return;
     if (tileCount_ <= 1 || !texVideo2_ || texVideoW_ <= 0) {
         SDL_RenderCopy(renderer_, texVideo_, nullptr, &vr);
         return;
@@ -928,41 +973,50 @@ void App::drawVideo(const SDL_Rect& vr) {
 // ---------------------------------------------------------------------------
 
 void App::renderSplash() {
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 8, 10, 16, 255);
     SDL_RenderClear(renderer_);
 
-    // KLAXON wordmark (real logo asset), fading in and out with the splash.
     float fade = stateTime_ < 0.5f ? stateTime_ / 0.5f
                 : (stateTime_ > 1.1f ? (1.6f - stateTime_) / 0.5f : 1.0f);
-    if (fade < 0) fade = 0;
+    if (fade < 0.0f) fade = 0.0f;
+    if (fade > 1.0f) fade = 1.0f;
+    const Uint8 alpha = (Uint8)(255.0f * fade);
+
+    int subY = SCREEN_H / 2 + 60;
     SDL_Texture* logo = hud_.texLogo();
     if (useLogo_ && logo) {
-        SDL_SetTextureAlphaMod(logo, (Uint8)(255 * fade));
-        hud_.drawLogo(SCREEN_W / 2, (SCREEN_H - 200) / 2 - 30, 700);
+        const int logoW = 620;
+        const int logoH = 675 * logoW / 1822;   // asset ratio 1822x675 (~230 px)
+        const int logoTop = (SCREEN_H - logoH) / 2 - 28;
+        SDL_SetTextureAlphaMod(logo, alpha);
+        int drawnH = hud_.drawLogo(SCREEN_W / 2, logoTop, logoW);
         SDL_SetTextureAlphaMod(logo, 255);
+        subY = logoTop + (drawnH > 0 ? drawnH : logoH) + 24;
     } else {
         int w = 0, h = 0;
         SDL_Color accent = { 92, 160, 255, 255 };
         SDL_Texture* mark = hud_.textTexture("wordmark", "KLAXON",
                                              hud_.fontDisplay(96), accent, &w, &h);
         if (mark) {
-            SDL_SetTextureAlphaMod(mark, (Uint8)(255 * fade));
-            SDL_Rect dst = { (SCREEN_W - w) / 2, (SCREEN_H - h) / 2 - 30, w, h };
+            const int markTop = (SCREEN_H - h) / 2 - 30;
+            SDL_SetTextureAlphaMod(mark, alpha);
+            SDL_Rect dst = { (SCREEN_W - w) / 2, markTop, w, h };
             SDL_RenderCopy(renderer_, mark, nullptr, &dst);
+            SDL_SetTextureAlphaMod(mark, 255);
+            subY = markTop + h + 20;
         }
     }
 
     int sw = 0, sh = 0;
-    SDL_Color gray = { 150, 165, 195, 255 };
+    SDL_Color dim = { 150, 165, 195, 255 };
     SDL_Texture* sub = hud_.textTexture("splashsub", "AN ACTION MAX EXPERIENCE",
-                                        hud_.fontBody(16), gray, &sw, &sh);
+                                        hud_.fontBody(16), dim, &sw, &sh);
     if (sub) {
-        float fade = stateTime_ < 0.5f ? stateTime_ / 0.5f
-                    : (stateTime_ > 1.1f ? (1.6f - stateTime_) / 0.5f : 1.0f);
-        if (fade < 0) fade = 0;
-        SDL_SetTextureAlphaMod(sub, (Uint8)(255 * fade));
-        SDL_Rect dst = { (SCREEN_W - sw) / 2, (SCREEN_H - sh) / 2 + 50, sw, sh };
+        SDL_SetTextureAlphaMod(sub, alpha);
+        SDL_Rect dst = { (SCREEN_W - sw) / 2, subY, sw, sh };
         SDL_RenderCopy(renderer_, sub, nullptr, &dst);
+        SDL_SetTextureAlphaMod(sub, 255);
     }
 }
 
@@ -970,8 +1024,7 @@ void App::renderTitle() {
     SDL_SetRenderDrawColor(renderer_, 8, 10, 16, 255);
     SDL_RenderClear(renderer_);
 
-    // Backdrop: deliberately no artwork.  A dark field and one orange rule
-    // reads as an arcade attract screen and keeps the wordmark in focus.
+    // Opaque vertical backdrop bands.
     if (titleLevel_ >= 1) {
         SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_NONE);
         const int shades[4] = { 10, 12, 14, 16 };
@@ -982,21 +1035,22 @@ void App::renderTitle() {
                                    (Uint8)(shades[i] + 7), 255);
             SDL_RenderFillRect(renderer_, &band);
         }
-        SDL_SetRenderDrawColor(renderer_, 92, 160, 255, 110);
-        SDL_Rect rule = { SCREEN_W / 2 - 300, 252, 600, 2 };
-        SDL_RenderFillRect(renderer_, &rule);
+        // Restore alpha blending for all subsequent semi-transparent UI draws.
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     }
 
-    // Wordmark: the KLAXON logo asset, or the text wordmark when logo=0.
+    // Wordmark + subtitle + accent rule.
     if (titleLevel_ >= 2) {
         const int logoW = 560;
         const int logoTop = 44;
-        const int logoH = 675 * logoW / 1822;   // asset ratio 1822x675
         const bool drewLogo = (useLogo_ && hud_.texLogo() != nullptr);
-        int subY = 130;
+        int subY = 180;
+        int ruleY = 252;
         if (drewLogo) {
-            hud_.drawLogo(SCREEN_W / 2, logoTop, logoW);
-            subY = logoTop + logoH + 10;
+            int drawnH = hud_.drawLogo(SCREEN_W / 2, logoTop, logoW);
+            int logoH = drawnH > 0 ? drawnH : (675 * logoW / 1822);
+            ruleY = logoTop + logoH + 2;
+            subY  = ruleY + 10;
         } else {
             int w = 0, h = 0;
             SDL_Color accent = { 92, 160, 255, 255 };
@@ -1005,21 +1059,28 @@ void App::renderTitle() {
             if (mark) {
                 SDL_Rect dst = { (SCREEN_W - w) / 2, 60, w, h };
                 SDL_RenderCopy(renderer_, mark, nullptr, &dst);
+                ruleY = 60 + h + 10;
+                subY  = ruleY + 12;
             }
         }
 
+        SDL_SetRenderDrawColor(renderer_, 92, 160, 255, 110);
+        SDL_Rect rule = { SCREEN_W / 2 - 300, ruleY, 600, 2 };
+        SDL_RenderFillRect(renderer_, &rule);
+
         int sw = 0, sh = 0;
-        SDL_Color subCol = { 176, 205, 245, 255 };
+        SDL_Color paleBlue = { 176, 205, 245, 255 };
         SDL_Texture* sub = hud_.textTexture("titlesub", "A C T I O N   M A X",
-                                            hud_.fontBody(20), subCol, &sw, &sh);
+                                            hud_.fontBody(20), paleBlue, &sw, &sh);
         if (sub) {
             SDL_Rect dst = { (SCREEN_W - sw) / 2, subY, sw, sh };
             SDL_RenderCopy(renderer_, sub, nullptr, &dst);
         }
-    }  // titleLevel_ >= 2 (wordmark)
+    }
 
-    // LAST GAME panel (top-left).
+    // LAST GAME panel (top-left), composed from pre-warmed labels + glyphs.
     if (titleLevel_ >= 3) {
+        SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
         SDL_Rect panel = { 36, 300, 320, 170 };
         SDL_SetRenderDrawColor(renderer_, 10, 12, 20, 216);
         SDL_RenderFillRect(renderer_, &panel);
@@ -1027,85 +1088,84 @@ void App::renderTitle() {
         SDL_RenderDrawRect(renderer_, &panel);
 
         int lw = 0, lh = 0;
-        SDL_Color amber = { 92, 160, 255, 255 };
+        SDL_Color accent = { 92, 160, 255, 255 };
         SDL_Texture* t = hud_.textTexture("lastgametitle", "LAST GAME",
-                                          hud_.fontBody(20), amber, &lw, &lh);
+                                          hud_.fontBody(20), accent, &lw, &lh);
         if (t) {
             SDL_Rect dst = { panel.x + 16, panel.y + 12, lw, lh };
             SDL_RenderCopy(renderer_, t, nullptr, &dst);
         }
 
-        char buf[96];
-        SDL_Color gray = { 176, 205, 245, 255 };
-        char lines[4][96];
-        snprintf(lines[0], sizeof(lines[0]), "Shots Fired: %d", lastShots_);
-        snprintf(lines[1], sizeof(lines[1]), "Good Hits:   %d", lastGood_);
-        snprintf(lines[2], sizeof(lines[2]), "Bad Hits:    %d", lastBad_);
+        SDL_Color paleBlue = { 176, 205, 245, 255 };
+        char vals[4][48];
+        snprintf(vals[0], sizeof(vals[0]), "%d", lastShots_);
+        snprintf(vals[1], sizeof(vals[1]), "%d", lastGood_);
+        snprintf(vals[2], sizeof(vals[2]), "%d", lastBad_);
         int shotScore = lastGood_ - lastBad_;
         int pct = (lastShots_ > 0) ? (100 * shotScore) / lastShots_ : 0;
-        snprintf(lines[3], sizeof(lines[3]), "Game Score:  %d (%d%%)",
-                 shotScore, pct);
+        snprintf(vals[3], sizeof(vals[3]), "%d (%d%%)", shotScore, pct);
+
+        static const char* kLabels[4] = {
+            "Shots Fired: ", "Good Hits:   ", "Bad Hits:    ", "Game Score:  "
+        };
+        static const char* kLabelIds[4] = { "lglbl0", "lglbl1", "lglbl2", "lglbl3" };
+
         for (int i = 0; i < 4; i++) {
-            std::string id = std::string("lg") + std::to_string(i);
-            SDL_Texture* lt = hud_.textTexture(id, lines[i],
-                                               hud_.fontBody(16), gray, &lw, &lh);
-            if (lt) {
-                SDL_Rect dst = { panel.x + 16, panel.y + 48 + i * 26, lw, lh };
-                SDL_RenderCopy(renderer_, lt, nullptr, &dst);
-            }
+            hud_.drawStatRow(panel.x + 16, panel.y + 48 + i * 26, false,
+                             kLabelIds[i], kLabels[i], vals[i], 16, paleBlue);
         }
     }
 
     // Pull trigger prompt (pulsing).
     if (titleLevel_ >= 4) {
         int pw = 0, ph = 0;
-        SDL_Color amber = { 92, 160, 255, 255 };
+        SDL_Color accent = { 92, 160, 255, 255 };
         SDL_Texture* t = hud_.textTexture("pullstart", "PULL TRIGGER TO START",
-                                          hud_.fontBody(20), amber, &pw, &ph);
+                                          hud_.fontBody(20), accent, &pw, &ph);
         hud_.drawPulsingCentred(t, pw, ph, SCREEN_H - 130, pulse_);
     }
 
     // Credits: one short line, bottom-left, clear of the centred toast.
     if (titleLevel_ >= 5) {
         int cw = 0, ch = 0;
-        SDL_Color gray = { 150, 165, 195, 255 };
+        SDL_Color dim = { 150, 165, 195, 255 };
         SDL_Texture* t1 = hud_.textTexture("credit1", "ScottD / Singe / DAPHNE",
-                                           hud_.fontBody(16), gray, &cw, &ch);
+                                           hud_.fontBody(16), dim, &cw, &ch);
         if (t1) {
             SDL_Rect dst = { 36, SCREEN_H - 30, cw, ch };
             SDL_RenderCopy(renderer_, t1, nullptr, &dst);
         }
     }
 
-    if (titleLevel_ >= 6) hud_.drawToast("Hold - (Wiimote) to quit");
+    if (titleLevel_ >= 6) hud_.drawToast("toast_quit", "Hold - (Wiimote) to quit");
 }
 
 void App::renderGameSelect() {
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 8, 10, 16, 255);
     SDL_RenderClear(renderer_);
 
     int w = 0, h = 0;
-    SDL_Color orange = { 92, 160, 255, 255 };
+    SDL_Color accent = { 92, 160, 255, 255 };
     SDL_Texture* head = hud_.textTexture("selecthead", "SELECT GAME",
-                                         hud_.fontDisplay(48), orange, &w, &h);
+                                         hud_.fontDisplay(48), accent, &w, &h);
     if (head) {
         SDL_Rect dst = { (SCREEN_W - w) / 2, 42, w, h };
         SDL_RenderCopy(renderer_, head, nullptr, &dst);
     }
 
     const int n = (int)registry_.games().size();
-    const int cardW = 210, cardH = 300;
-    int gap = (SCREEN_W - n * cardW) / (n + 1);
-    int y = (SCREEN_H - cardH) / 2 + 10;
+    const int gap = (SCREEN_W - n * kCardW) / (n + 1);
+    const int y = (SCREEN_H - kCardH) / 2 + 10;
 
     for (int i = 0; i < n; i++) {
         const GameConfig& cfg = registry_.games()[i];
-        int x = gap + i * (cardW + gap);
+        int x = gap + i * (kCardW + gap);
         bool sel = (i == selectedGame_);
         int yy = y - (sel ? 8 : 0);
 
         // Card panel.
-        SDL_Rect card = { x, yy, cardW, cardH };
+        SDL_Rect card = { x, yy, kCardW, kCardH };
         SDL_SetRenderDrawColor(renderer_, 10, 12, 20, 230);
         SDL_RenderFillRect(renderer_, &card);
 
@@ -1114,17 +1174,29 @@ void App::renderGameSelect() {
         SDL_SetRenderDrawColor(renderer_, border.r, border.g, border.b, 255);
         SDL_RenderDrawRect(renderer_, &card);
         if (sel) {  // double border for glow
-            SDL_Rect outer = { x - 3, yy - 3, cardW + 6, cardH + 6 };
+            SDL_Rect outer = { x - 3, yy - 3, kCardW + 6, kCardH + 6 };
             SDL_RenderDrawRect(renderer_, &outer);
         }
 
-        // Box art (preloaded at boot).
-        if (texArt_[i]) {
-            SDL_Rect artRect = { x + 5, yy + 5, cardW - 10, cardH - 50 };
+        // Box art (preloaded at boot), fitted cleanly inside the card area.
+        if (i < 5 && texArt_[i]) {
+            int aw = 0, ah = 0;
+            SDL_QueryTexture(texArt_[i], nullptr, nullptr, &aw, &ah);
+            const int boxX = x + 6, boxY = yy + 6;
+            const int boxW = kCardW - 12, boxH = kCardH - 54;
+            SDL_Rect artRect = { boxX, boxY, boxW, boxH };
+            if (aw > 0 && ah > 0) {
+                float sx = (float)boxW / (float)aw;
+                float sy = (float)boxH / (float)ah;
+                float sc = sx < sy ? sx : sy;
+                int dw = (int)(aw * sc);
+                int dh = (int)(ah * sc);
+                artRect = { boxX + (boxW - dw) / 2, boxY + (boxH - dh) / 2, dw, dh };
+            }
             SDL_RenderCopy(renderer_, texArt_[i], nullptr, &artRect);
         }
 
-        // Title + readiness.
+        // Title + readiness (clamped to card width so long names never overflow).
         int lw = 0, lh = 0;
         SDL_Color tc = cfg.ready ? SDL_Color{ 235, 235, 240, 255 }
                                  : SDL_Color{ 130, 60, 60, 255 };
@@ -1132,7 +1204,13 @@ void App::renderGameSelect() {
         SDL_Texture* t = hud_.textTexture(id, cfg.title.c_str(),
                                           hud_.fontBody(16), tc, &lw, &lh);
         if (t) {
-            SDL_Rect dst = { x + (cardW - lw) / 2, yy + cardH - 40, lw, lh };
+            int dw = lw, dh = lh;
+            const int maxW = kCardW - 12;
+            if (dw > maxW && dw > 0) {
+                dh = dh * maxW / dw;
+                dw = maxW;
+            }
+            SDL_Rect dst = { x + (kCardW - dw) / 2, yy + kCardH - 42, dw, dh };
             SDL_RenderCopy(renderer_, t, nullptr, &dst);
         }
         if (!cfg.ready) {
@@ -1141,83 +1219,24 @@ void App::renderGameSelect() {
                                                  SDL_Color{ 255, 80, 80, 255 },
                                                  &lw, &lh);
             if (miss) {
-                SDL_Rect dst = { x + (cardW - lw) / 2, yy + cardH - 20, lw, lh };
+                SDL_Rect dst = { x + (kCardW - lw) / 2, yy + kCardH - 22, lw, lh };
                 SDL_RenderCopy(renderer_, miss, nullptr, &dst);
             }
         }
     }
 
-    hud_.drawToast("AIM at a game - PULL B to play");
-}
+    hud_.drawToast("toast_select", "AIM at a game - PULL B to play");
 
-void App::renderGameType() {
-    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
-    SDL_RenderClear(renderer_);
-
-    SDL_Rect vr;
-    videoRect(&vr);
-    drawVideo(vr);
-
-    // Faithful Singe halves: left = Standard, right = Limited Ammo.
-    const InputManager::State& in = input_.state();
-    bool rightSel = !in.aiming || in.aimX >= 0.5f;
-
-    SDL_Rect left  = { vr.x + 20, vr.y + 220, vr.w / 2 - 40, 220 };
-    SDL_Rect right = { vr.x + vr.w / 2 + 20, vr.y + 220, vr.w / 2 - 40, 220 };
-
-    auto drawPanel = [&](const SDL_Rect& r, bool sel, const char* heading,
-                         const char* l1, const char* l2, const char* idh,
-                         const char* id1, const char* id2) {
-        SDL_SetRenderDrawColor(renderer_, 10, 12, 20, 200);
-        SDL_RenderFillRect(renderer_, &r);
-        SDL_Color border = sel ? SDL_Color{ 92, 160, 255, 255 }
-                               : SDL_Color{ 60, 64, 76, 255 };
-        SDL_SetRenderDrawColor(renderer_, border.r, border.g, border.b, 255);
-        SDL_RenderDrawRect(renderer_, &r);
-
-        int w = 0, h = 0;
-        SDL_Color white = { 235, 235, 240, 255 };
-        SDL_Color amber = { 92, 160, 255, 255 };
-        SDL_Color gray  = { 170, 175, 185, 255 };
-        SDL_Texture* ht = hud_.textTexture(idh, heading,
-                                           hud_.fontDisplay(48), amber, &w, &h);
-        if (ht) {
-            SDL_Rect dst = { r.x + (r.w - w) / 2, r.y + 24, w, h };
-            SDL_RenderCopy(renderer_, ht, nullptr, &dst);
-        }
-        SDL_Texture* t1 = hud_.textTexture(id1, l1, hud_.fontBody(16),
-                                           white, &w, &h);
-        if (t1) {
-            SDL_Rect dst = { r.x + (r.w - w) / 2, r.y + 110, w, h };
-            SDL_RenderCopy(renderer_, t1, nullptr, &dst);
-        }
-        SDL_Texture* t2 = hud_.textTexture(id2, l2, hud_.fontBody(16),
-                                           gray, &w, &h);
-        if (t2) {
-            SDL_Rect dst = { r.x + (r.w - w) / 2, r.y + 136, w, h };
-            SDL_RenderCopy(renderer_, t2, nullptr, &dst);
-        }
-    };
-
-    drawPanel(left, !rightSel, "STANDARD",
-              "Shoot the bad guys.", "Unlimited ammo.", "stdh", "std1", "std2");
-    drawPanel(right, rightSel, "LIMITED AMMO",
-              "5 misses and you're done.", "Good hits refund.", "limh", "lim1", "lim2");
-
-    int hw = 0, hh = 0;
-    SDL_Texture* head = hud_.textTexture("typetitle", "SELECT GAME TYPE",
-                                         hud_.fontDisplay(48),
-                                         SDL_Color{ 92, 160, 255, 255 },
-                                         &hw, &hh);
-    if (head) {
-        SDL_Rect dst = { (SCREEN_W - hw) / 2, 40, hw, hh };
-        SDL_RenderCopy(renderer_, head, nullptr, &dst);
+    // Draw crosshair on GAME_SELECT so the player can see where they're aiming.
+    if (input_.state().aiming) {
+        float sx = 0.0f, sy = 0.0f;
+        aimScreenCoords(&sx, &sy);
+        hud_.drawCrosshair((int)sx, (int)sy);
     }
-
-    hud_.drawToast("AIM left for Standard, right for Limited - PULL B");
 }
 
 void App::renderVideoScreen(bool hud) {
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
 
@@ -1235,11 +1254,11 @@ void App::renderVideoScreen(bool hud) {
         hud_.drawScore(84, SCREEN_H - 120, detector_.score());
     }
 
-    // Crosshair (aim position, any state with a remote).
-    const InputManager::State& in = input_.state();
-    if (in.aiming) {
-        hud_.drawCrosshair((int)(in.aimX * SCREEN_W),
-                           (int)(in.aimY * SCREEN_H));
+    // Crosshair (with aimFlipY_ applied identically to hit detection).
+    if (input_.state().aiming) {
+        float sx = 0.0f, sy = 0.0f;
+        aimScreenCoords(&sx, &sy);
+        hud_.drawCrosshair((int)sx, (int)sy);
     }
 
     if (state_ == AppState::INTRO) {
@@ -1255,6 +1274,7 @@ void App::renderVideoScreen(bool hud) {
 void App::renderGameOver() {
     renderVideoScreen(false);
 
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 170);
     SDL_Rect full = { 0, 0, SCREEN_W, SCREEN_H };
     SDL_RenderFillRect(renderer_, &full);
@@ -1268,33 +1288,38 @@ void App::renderGameOver() {
         SDL_RenderCopy(renderer_, go, nullptr, &dst);
     }
 
-    const GameConfig* cfg = activeGame_ >= 0
-        ? &registry_.games()[activeGame_] : nullptr;
-
-    char buf[96];
     SDL_Color white = { 235, 235, 240, 255 };
-    int lw = 0, lh = 0;
     int y = 260;
-    struct { const char* id; std::string text; } rows[5];
-    rows[0] = { "go0", cfg ? cfg->title : "" };
-    snprintf(buf, sizeof(buf), "Shots Fired: %d", lastShots_);
-    rows[1] = { "go1", buf };
-    snprintf(buf, sizeof(buf), "Good Hits:   %d", lastGood_);
-    rows[2] = { "go2", buf };
-    snprintf(buf, sizeof(buf), "Bad Hits:    %d", lastBad_);
-    rows[3] = { "go3", buf };
-    int shotScore = lastGood_ - lastBad_;
-    int pct = (lastShots_ > 0) ? (100 * shotScore) / lastShots_ : 0;
-    snprintf(buf, sizeof(buf), "Game Score:  %d  (%d%%)", shotScore, pct);
-    rows[4] = { "go4", buf };
 
-    for (int i = 0; i < 5; i++) {
-        SDL_Texture* t = hud_.textTexture(rows[i].id, rows[i].text.c_str(),
+    if (activeGame_ >= 0 && activeGame_ < (int)registry_.games().size()) {
+        int lw = 0, lh = 0;
+        const GameConfig& cfg = registry_.games()[activeGame_];
+        std::string tid = "gotitle" + std::to_string(activeGame_);
+        SDL_Texture* t = hud_.textTexture(tid, cfg.title.c_str(),
                                           hud_.fontBody(20), white, &lw, &lh);
         if (t) {
             SDL_Rect dst = { (SCREEN_W - lw) / 2, y, lw, lh };
             SDL_RenderCopy(renderer_, t, nullptr, &dst);
         }
+    }
+    y += 42;
+
+    char vals[4][48];
+    snprintf(vals[0], sizeof(vals[0]), "%d", lastShots_);
+    snprintf(vals[1], sizeof(vals[1]), "%d", lastGood_);
+    snprintf(vals[2], sizeof(vals[2]), "%d", lastBad_);
+    int shotScore = lastGood_ - lastBad_;
+    int pct = (lastShots_ > 0) ? (100 * shotScore) / lastShots_ : 0;
+    snprintf(vals[3], sizeof(vals[3]), "%d  (%d%%)", shotScore, pct);
+
+    static const char* kLabels[4] = {
+        "Shots Fired: ", "Good Hits:   ", "Bad Hits:    ", "Game Score:  "
+    };
+    static const char* kLabelIds[4] = { "golbl0", "golbl1", "golbl2", "golbl3" };
+
+    for (int i = 0; i < 4; i++) {
+        hud_.drawStatRow(SCREEN_W / 2, y, true,
+                         kLabelIds[i], kLabels[i], vals[i], 20, white);
         y += 36;
     }
 
@@ -1306,6 +1331,7 @@ void App::renderGameOver() {
 }
 
 void App::renderNoMedia() {
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(renderer_, 8, 10, 16, 255);
     SDL_RenderClear(renderer_);
 
@@ -1323,7 +1349,7 @@ void App::renderNoMedia() {
     SDL_Color gray = { 170, 175, 185, 255 };
     SDL_Texture* t = hud_.textTexture(
         "noline1",
-        "Copy the tape media to <SD>:/wiiu/apps/Klaxon-ActionMax/media/",
+        "Copy the tape media to <SD>:/wiiu/apps/Klaxon-ActionMax/data/media/",
         hud_.fontBody(16), gray, &lw, &lh);
     if (t) {
         SDL_Rect dst = { (SCREEN_W - lw) / 2, y, lw, lh };
@@ -1338,21 +1364,33 @@ void App::renderNoMedia() {
         SDL_RenderCopy(renderer_, t, nullptr, &dst);
     }
 
-    // Per-game status.
+    // Per-game status (using pre-warmed cache keys).
     y += 90;
-    for (const auto& g : registry_.games()) {
-        std::string id = "nogame" + g.id;
+    for (size_t i = 0; i < registry_.games().size() && i < 5; i++) {
+        const GameConfig& g = registry_.games()[i];
         std::string line = g.id + ": " + g.statusNote;
-        SDL_Texture* lt = hud_.textTexture(id, line.c_str(),
-                                           hud_.fontBody(16), gray, &lw, &lh);
+        SDL_Texture* lt = hud_.textTexture("nogame" + std::to_string(i),
+                                           line.c_str(), hud_.fontBody(16),
+                                           gray, &lw, &lh);
         if (lt) {
             SDL_Rect dst = { 200, y, lw, lh };
             SDL_RenderCopy(renderer_, lt, nullptr, &dst);
         }
         y += 26;
     }
+    if (!registry_.commonReady) {
+        std::string cline = "common: " + registry_.commonStatusNote;
+        SDL_Texture* ct = hud_.textTexture("nocommon", cline.c_str(),
+                                           hud_.fontBody(16),
+                                           SDL_Color{ 255, 80, 80, 255 },
+                                           &lw, &lh);
+        if (ct) {
+            SDL_Rect dst = { 200, y + 8, lw, lh };
+            SDL_RenderCopy(renderer_, ct, nullptr, &dst);
+        }
+    }
 
-    hud_.drawToast("Hold - (Wiimote) to quit");
+    hud_.drawToast("toast_quit", "Hold - (Wiimote) to quit");
 }
 
 void App::render() {
@@ -1360,7 +1398,6 @@ void App::render() {
         case AppState::SPLASH:      renderSplash(); break;
         case AppState::TITLE:       renderTitle(); break;
         case AppState::GAME_SELECT: renderGameSelect(); break;
-        case AppState::GAME_TYPE:   renderGameType(); break;
         case AppState::INTRO:       renderVideoScreen(true); break;
         case AppState::PLAYING:     renderVideoScreen(true); break;
         case AppState::GAME_OVER:   renderGameOver(); break;

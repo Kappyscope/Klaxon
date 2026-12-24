@@ -144,10 +144,14 @@ bool Sha256::quickFile(const char* path, size_t prefixBytes,
         remaining -= got;
         total += got;
     }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
     // wut/newlib: ftell is fine here (largest media file is ~0.5 GB).
     long sz64 = ftell(f);
     fclose(f);
+    if (sz64 < 0) return false;
 
     uint8_t trailer[8];
     uint64_t sz = (uint64_t)sz64;

@@ -54,6 +54,12 @@ public:
 
 private:
     bool parseGameCfg(const std::string& path, GameConfig& cfg);
+    bool verifyFileAgainstManifest(const std::string& filePath,
+                                   const std::string& manifestRel,
+                                   bool fullVerify,
+                                   uint64_t* outSize,
+                                   std::string* outHash,
+                                   std::string& outNote) const;
     void resolveMedia(GameConfig& cfg, bool fullVerify);
 
     std::vector<GameConfig> games_;

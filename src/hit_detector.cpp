@@ -60,9 +60,9 @@ void HitDetector::pullTrigger() {
 
 PixelState HitDetector::getPixelState(PixelSampleFn sampleFn, void* user,
                                       int x, int y) const {
-    // deadzone(): exactly the script's test.  x/y == 0 or beyond the
-    // playfield extent carries no tape information.
-    if (x == 0 || y == 0 || x > pf_.sensorX || y > pf_.sensorY) {
+    // deadzone(): reject negative/zero coordinates (including pillarbox bars)
+    // and anything beyond the playfield extent.
+    if (x <= 0 || y <= 0 || x > pf_.sensorX || y > pf_.sensorY) {
         return PIXEL_UNKNOWN;
     }
 
