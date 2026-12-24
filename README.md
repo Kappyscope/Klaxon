@@ -50,8 +50,8 @@ tapes. That's it — the `.wuhb` already contains every font, sprite, sound and
 game config the app needs; only the tapes live outside it.
 
 Check the download if you like: the release asset is
-SHA-256 `2216D12DA1D1E1874130CFC6861768861D1E5B2B27F8F20FA11CBBDB6669A0B7`
-(6,499,724 bytes).
+SHA-256 `55EC7498432059F5F0E747ECFB99DCDFD7FEEECF11DD6665245511A6C61FEE77`
+(4,901,700 bytes).
 
 ### Option B — build it yourself
 
